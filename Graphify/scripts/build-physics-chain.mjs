@@ -157,7 +157,9 @@ async function buildCodeSites(paramNames, stepSites = {}) {
      * 而不是该子过程的前 8 个。**三个键缺一不可**——2026-10-01 之前只挂了前两个，
      * 于是 4 个盒子产物（`matter_power` / `vcb` / `perturb_field` / `filtered_xray`）
      * 那几条**故意写成三段单元码**的 hint 一个都查不到，`refs` 空着（`algorithmPending` 里那批）。
-     * 注意：`paramHints` 只挂阶段与子过程两个键（参数归属的口径不跟着改，避免一次动两处口径）。
+     * **参数归属与落点用同一套键**：两级时，凡是把锚点写成三段单元码的量在矩阵里永远查不到参数
+     * ——落点对得上、归属全空（`filtered_xray` 的 `S14.3.1` 那 10 个量就是这批）。
+     * 两条路读同一份 `codeHints`，键的粒度就必须一致，否则真源写得越细、归属越是空的。
      */
     for (const key of new Set([stageCode, subprocess.code, unit.code])) {
       byStage.set(key, [...(byStage.get(key) ?? []), ...entries])
@@ -185,7 +187,7 @@ async function buildCodeSites(paramNames, stepSites = {}) {
             ? body.includes(`->${name}`) || body.includes(`.${name}`) || body.includes(`"${name}"`) || body.includes(`'${name}'`)
             : body.includes(`->${name}`) || body.includes(`.${name}`)
           if (!read) continue
-          for (const key of new Set([stageCode, subprocess.code])) {
+          for (const key of new Set([stageCode, subprocess.code, unit.code])) {
             if (!paramHints.has(key)) paramHints.set(key, new Set())
             paramHints.get(key).add(name)
           }
@@ -772,7 +774,7 @@ async function main() {
       const blockOrder = new Map(blockItems.map((item) => [item.id, item.order ?? 0]))
       const boxIds = blockItems.map((item) => item.id)
       /**
-       * **块间接口边**：主图唯一的边（**20 条**：24 条跨块依赖落在 20 对块上）。两端分属不同块的"量 → 量"依赖汇总而来，
+       * **块间接口边**：主图唯一的边（**21 条**：32 条跨块依赖落在 21 对块上）。两端分属不同块的"量 → 量"依赖汇总而来，
        * 同一对块只留一条，**标签写跨界流动的那个量的符号**（如 `④ → ⑤ Q_HII`，见 design.md D5）。
        * 静息不画：`focusOnly: true` —— 悬浮两端任一块时才显现。
        */
@@ -1286,15 +1288,15 @@ async function main() {
         },
         nodes: [...gNodes, ...blockNodes, ...segNodes],
         /**
-         * 一级（主图）的边 = **20 条块间接口**（`iface:*`）：静息不画，悬浮两端任一块时才显现
-         * （`focusOnly` 字段，）。`gEdges` 那 34 条"量 → 量"仍留在数据里：
-         * 块内 10 条留给子图画，块间 24 条已**汇总成 20 条**接口边（同一对块合并成一条）。
+         * 一级（主图）的边 = **21 条块间接口**（`iface:*`）：静息不画，悬浮两端任一块时才显现
+         * （`focusOnly` 字段，）。`gEdges` 那 58 条"量 → 量"仍留在数据里：
+         * 块内 26 条留给子图画，块间 32 条已**汇总成 21 条**接口边（同一对块合并成一条）。
          * 视图按 `parent` 聚焦，一级只看得到块。
          */
         edges: [...gEdges, ...interfaceEdges, ...feedbackEdges],
         /**
          * **块（一级的 10 个过程块 + 1 个层）**：一级划分的事实全在这一处，视图与自检都读它、不各自重算。
-         *   · `members`：那 39 个物理量（不重不漏，自检逐块核）；层的成员（`tgamma`）也是物理量，照常计入；
+         *   · `members`：那 41 个物理量（不重不漏，自检逐块核）；层的成员（`tgamma`）也是物理量，照常计入；
          *   · `enterable`：`kind === 'process'` 才可进入；层不可进入（进去没有子图）；
          *   · `codeAnchor`：`.c` + `Compute*` + 盒子结构名，自检逐条断言真实存在；
          *   · `interfaceIn` / `interfaceOut`：对外接口是哪几条 `iface:*`（**只供自检**核对

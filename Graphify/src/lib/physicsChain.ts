@@ -4,7 +4,8 @@
  * 口径来自 `docs/notes/physics-chain/README.md`（账本），本文件只做**取数与规则编码**，不做判断：
  *   · **层级**（layer）：表面 / 子图 —— 表面只放物理（公式、物理量、谱、函数、过程），
  *     工程实现与实现选择沉到它所属节点的子图里；**子图不是"工程的去处"**，里面也可以再是物理。
- *   · **种类**（kind）：物理量 / 谱 / 函数 / 过程 / 工程项 —— 颜色按它分。
+ *   · **种类**（kind）：物理量 / 谱 / 函数 / 过程 / 工程项 —— 名字由本文件出（`KIND_LABELS`），
+ *     颜色不在本文件：按 `node[type]` 取自 `lib/types.ts` 的 `NODE_TYPE_COLORS`。
  *   · **观测量**（observable）：不占颜色，视图上用重边框表示（`δT_b` 既是量又是出口，一个节点只能有一种颜色）。
  *   · **开关**：挂在**边**上（虚线箭头 + 箭头上的虚线框）；`gatesEdges` 里的 `from->to` 就是它门控的边。
  */
@@ -278,8 +279,15 @@ export const degeneracies = (): unknown[] => chain.degeneracies ?? []
 
 export const statsOf = (): Record<string, number> => chain.stats ?? {}
 
-/* ---------------- 种类与颜色（颜色只表示"它是什么"，观测量用重边框） ---------------- */
+/* ---------------- 种类（名字在这，颜色在 types.ts；观测量用重边框、不占颜色） ---------------- */
 
+/**
+ * 种类显示名：**名字**这里的唯一真源。
+ *
+ * **颜色不在这张表里**：种类色按 `node[type]` 取自 `lib/types.ts` 的 `NODE_TYPE_COLORS`，
+ * 由 `graph/styles.ts` → `cytoscapeSetup.ts` 施加到画布（属性面板那颗圆点徽标读同一张表）。
+ * 同一件事只留一处口径——两张并存的色表会让人照另一份去读出并不存在的颜色。
+ */
 export const KIND_LABELS: Record<NodeKind, string> = {
   quantity: '物理量',
   spectrum: '谱',
@@ -288,20 +296,6 @@ export const KIND_LABELS: Record<NodeKind, string> = {
   engineering: '工程项',
   driver: '驱动量',
 }
-
-/** 每个种类一个色相；子图节点统一压暗（仍保留自己的色相，便于分辨种类） */
-export const KIND_STYLES: Record<NodeKind, { dot: string; border: string; text: string; bg: string }> = {
-  quantity: { dot: 'bg-sky-500', border: 'border-sky-300', text: 'text-sky-900', bg: 'bg-sky-50' },
-  spectrum: { dot: 'bg-indigo-500', border: 'border-indigo-300', text: 'text-indigo-900', bg: 'bg-indigo-50' },
-  function: { dot: 'bg-violet-500', border: 'border-violet-300', text: 'text-violet-900', bg: 'bg-violet-50' },
-  process: { dot: 'bg-emerald-500', border: 'border-emerald-300', text: 'text-emerald-900', bg: 'bg-emerald-50' },
-  engineering: { dot: 'bg-slate-400', border: 'border-slate-300', text: 'text-slate-700', bg: 'bg-slate-100' },
-  driver: { dot: 'bg-amber-500', border: 'border-amber-300', text: 'text-amber-900', bg: 'bg-amber-50' },
-}
-
-/** 取样式时一律走这里：认不出的种类降级成工程项那种暗色，**不抛错**（页面不该因为一个字段崩掉） */
-export const kindStyleOf = (node: ChainNode): (typeof KIND_STYLES)[NodeKind] =>
-  KIND_STYLES[node.kind] ?? KIND_STYLES.engineering
 
 /** 种类显示名，同样兜底 */
 export const kindLabelOf = (node: ChainNode): string => KIND_LABELS[node.kind] ?? String(node.kind ?? '未标种类')
@@ -650,7 +644,8 @@ export const paramsOfProcess = (processId: string): string[] => {
 }
 
 /**
- * 过程面的**词条**（左栏直接渲染的一行）：过程名 + 下辖量数 + 论文出处数 + 相关参数数 + 拟合律口径。
+ * 过程面的**词条**（左栏直接渲染的一行）：过程名 + 下辖量数 + 论文出处数 + 相关参数数 + 拟合律口径
+ * ＋展开后那一栏相关参数（口径见 `relatedParams`）。
  * 三个数字都在这里数好，面板只管显示（它与 `ChainParamEntry` 是同一种东西的两个出口）。
  *
  * **故意不带主块的显示名**：词条上只出现过程名，不出现 `M8 气体热与自旋温度` 这类代码模块块名
@@ -672,6 +667,14 @@ export interface ChainProcessEntry {
   note?: string
   /** 下辖量的清单（词条展开时列出来；点每一项定位到那个量） */
   members: { id: string; label: string }[]
+  /**
+   * 与它相关的参数（词条展开时与「物理量」分两栏列出；点每一项切到参数面并选中）。
+   *
+   * **现算，不是第二份归属表**：口径与参数面**同一份**（`paramsOfProcess` → `paramTouchedNodes`
+   * → `paramMatrix`），所以这里列出的就是参数面里"作用于这条过程的量"的那些行——两个方向对得上。
+   * 量与参数是两回事：量是这条过程算出来的产物，参数是拧它的旋钮，所以分栏列、不混在一起。
+   */
+  relatedParams: { name: string; group: string }[]
 }
 
 /** 量的显示名：读生成物里那份与画布同形状的图（`ChainNode` 上没有 `label`，只有符号与名字） */
@@ -699,6 +702,10 @@ export const chainProcessEntries = (): ChainProcessEntry[] =>
     fit: item.fit,
     note: item.note,
     members: item.members.map((id) => ({ id, label: labelOfGraphNode(id) })),
+    /* 按名字排：与参数面那些行的顺序一致（`paramEntries` 也是按名字排），两处翻同一批参数不跳序 */
+    relatedParams: paramsOfProcess(item.id)
+      .map((name) => ({ name, group: paramEntryOf(name)?.group ?? PARAM_GROUP_FALLBACK }))
+      .sort((a, b) => a.name.localeCompare(b.name)),
   }))
 
 /* ============ 四路检索：参数 / 物理量 / 过程名 / 论文出处 ============ */
