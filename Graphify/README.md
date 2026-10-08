@@ -418,7 +418,7 @@ node scripts/restructure-ic-product-chains.mjs [--apply]  # 只重组初始条�
   构造的识别按语言分家族（`#` / `//` / `!` 行注释、块注释、三引号、反引号模板串、反斜杠续行），
   见 `server/lib/lexState.mjs`。
 - **大文件**（默认超过 2 MB 或 3000 行）照样能分段读完，但抽屉顶部会说明
-  「按段加载，完整阅读建议在 VS Code 中打开」并给出具体原因，不会静默只给一小段。
+  「按段加载，完整阅读建议在编辑器里打开」并给出具体原因，不会静默只给一小段。
   两个阈值可用 `GRAPHIFY_CODE_MAX_BYTES` / `GRAPHIFY_CODE_LARGE_LINES` 调，单次响应的
   行数上限是 `GRAPHIFY_CODE_MAX_LINES`（默认 400，段大小 300 小于它，所以正常分页不会被夹）。
 - 服务端两种取法，语义分开：默认 `start/end + context`（围绕引用行多给一点上下文，
