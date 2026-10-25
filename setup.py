@@ -21,16 +21,19 @@ def _read(name: str):
 if "TOXENV" in os.environ and "SETUPPY_CFLAGS" in os.environ:
     os.environ["CFLAGS"] = os.environ["SETUPPY_CFLAGS"]
 
+HMF_REQ = "hmf>=3.6.2"
+
 test_req = [
     "clang-format",
     "clang-tidy",
-    "hmf",
+    "mpmath",
+    HMF_REQ,
     "pre-commit",
     "pytest>=5.0",
     "pytest-cov",
     "tox",
     "pytest-remotedata>=0.3.2",
-    "powerbox",
+    "powerbox>=1.0.0",
     "pytest-plt",
     "pytest-benchmark",
     "tyro",
@@ -46,7 +49,7 @@ setup(
     license="MIT license",
     description="A semi-numerical cosmological simulation code for the 21cm signal",
     long_description="{}\n{}".format(
-        re.compile("^.. start-badges.*^.. end-badges", re.M | re.S).sub(
+        re.compile("^.. start-badges.*^.. end-badges", re.MULTILINE | re.DOTALL).sub(
             "", _read("README.rst")
         ),
         re.sub(":[a-z]+:`~?(.*?)`", r"``\1``", _read("CHANGELOG.rst")),
@@ -58,7 +61,7 @@ setup(
     packages=find_packages("src"),
     package_dir={"": "src"},
     include_package_data=True,
-    python_requires=">=3.11",
+    python_requires=">=3.12",
     zip_safe=False,
     classifiers=[
         # complete classifier list: http://pypi.python.org/pypi?%3Aaction=list_classifiers
@@ -69,9 +72,9 @@ setup(
         "Operating System :: POSIX",
         "Programming Language :: Python",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
-        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
         "Programming Language :: Python :: Implementation :: CPython",
     ],
     keywords=["Epoch of Reionization", "Cosmology"],
@@ -88,10 +91,13 @@ setup(
         "cosmotile>=0.2.5",
         "attrs",
         "tqdm",
-        "classy>=3.3.4",
+        # classy 3.4.0.0 on PyPI is a broken sdist (missing the C sources), so cap it
+        "classy>=3.3.4,<3.4",
         "cyclopts",
         "tomlkit",
-        "hmf",
+        HMF_REQ,
+        "deprecation",
+        "packaging",
     ],
     extras_require={"tests": test_req, "docs": doc_req, "dev": test_req + doc_req},
     setup_requires=["cffi>=1.0", "setuptools_scm"],

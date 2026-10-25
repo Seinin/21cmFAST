@@ -4,6 +4,7 @@ import matplotlib as mpl
 import numpy as np
 import pytest
 
+import py21cmfast as p21c
 from py21cmfast.wrapper import cfuncs as cf
 
 from .produce_integration_test_data import get_all_options_struct, print_failure_stats
@@ -11,7 +12,7 @@ from .produce_integration_test_data import get_all_options_struct, print_failure
 # NOTE: The relative tolerance is set to cover the inaccuracy in interpolaton
 #       Whereas absolute tolerances are set to avoid issues with minima
 #       i.e the SFRD table has a forced minima of exp(-50)
-#       Currently (with the #defined bin numbers) the minihalo tables have a ~1.5 % error maximum
+#       Currently (with the #defined bin numbers) the mcg tables have a ~1.5 % error maximum
 #       With >1% error in less than 4% of bins (at the high turnover mass where fcoll is tiny)
 #       The rest of the tables (apart from the xfail inverse tables) are well under 1% error
 
@@ -45,7 +46,7 @@ options_hmf = list(OPTIONS_HMF.keys())
 
 # This is confusing and we should change the dict to a list
 options_intmethod = list(OPTIONS_INTMETHOD.keys())
-# the minihalo ffcoll tables have some bins (when Mturn -> M_turn_upper) which go above 10% error compared to their "integrals"
+# the mcg ffcoll tables have some bins (when Mturn -> M_turn_upper) which go above 10% error compared to their "integrals"
 #    they can pass by doubling the number of M_turn bins and setting relative error to 5% but I think this
 #    is better left for later
 
@@ -62,16 +63,30 @@ def mass_range():
     return np.logspace(7, 13, num=200)
 
 
-# Mass turnover range for testing CMF/UMF integrals
-@pytest.fixture(scope="module")
-def log10_mturn_range():
-    return np.linspace(5, 8.5, num=40)
-
-
 # redshift range for testing UMF integrals
 @pytest.fixture(scope="module")
 def z_range():
     return np.linspace(6, 35, num=100)
+
+
+@pytest.fixture(scope="module")
+def default_input_struct_mcgs(default_input_struct_lc):
+    """A default input struct with mcgs turned on."""
+    return default_input_struct_lc.evolve_input_structs(
+        USE_MCGS=True,
+        V_CB_MODEL="AVG-DEBUG",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
+        USE_TS_FLUCT=True,
+        M_TURN_STELLAR_FEEDBACK=5.0,
+    ).with_logspaced_redshifts(zmin=6, step=1.2)
+
+
+@pytest.fixture(scope="module")
+def default_global_evolution_mcgs(default_input_struct_mcgs):
+    """A default global signal (with mcgs)."""
+    return p21c.run_global_evolution(inputs=default_input_struct_mcgs)
 
 
 def get_delta_subset(inputs, redshift, R, delta_range):
@@ -362,140 +377,148 @@ def test_FgtrM_conditional_tables(R, delta_range, plt):
 
 
 @pytest.mark.parametrize("name", options_hmf)
-def test_SFRD_z_tables(name, z_range, log10_mturn_range, plt):
+def test_SFRD_z_tables(name, z_range, default_global_evolution_mcgs, plt):
     redshift, kwargs = OPTIONS_HMF[name]
+    global_evolution = default_global_evolution_mcgs
     inputs = get_all_options_struct(
         redshift,
-        USE_MINI_HALOS=True,
-        INHOMO_RECO=True,
+        USE_MCGS=True,
+        V_CB_MODEL="AVG-DEBUG",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
         USE_TS_FLUCT=True,
+        ZPRIME_STEP_FACTOR=1.2,  # needed because we need inputs.node_redshifts == global_evolution.node_redshifts
+        M_TURN_STELLAR_FEEDBACK=5.0,
+        node_redshifts=global_evolution.node_redshifts,
         **kwargs,
     )["inputs"]
 
-    z_input, mt_input = np.meshgrid(z_range, log10_mturn_range, indexing="ij")
-    SFRD_tables, SFRD_tables_mini = cf.evaluate_SFRD_z(
+    SFRD_tables_acg, SFRD_tables_mcg = cf.evaluate_SFRD_z(
         inputs=inputs.evolve_input_structs(
             USE_INTERPOLATION_TABLES="hmf-interpolation"
         ),
-        redshifts=z_input,
-        log10mturns=mt_input,
+        redshifts=z_range,
+        global_evolution=global_evolution,
     )
-    SFRD_integrals, SFRD_integrals_mini = cf.evaluate_SFRD_z(
+    SFRD_integrals_acg, SFRD_integrals_mcg = cf.evaluate_SFRD_z(
         inputs=inputs.evolve_input_structs(
             USE_INTERPOLATION_TABLES="sigma-interpolation"
         ),
-        redshifts=z_input,
-        log10mturns=mt_input,
+        redshifts=z_range,
+        global_evolution=global_evolution,
     )
 
     abs_tol = 1e-5
     if plt == mpl.pyplot:
-        xl = log10_mturn_range.size - 1
-        sel_m = np.linspace(0, xl, num=5).astype(int)
         make_table_comparison_plot(
             [z_range, z_range],
-            [np.array([0]), 10 ** log10_mturn_range[sel_m]],
-            [SFRD_tables[..., 0], SFRD_tables_mini[..., sel_m]],
-            [SFRD_integrals[..., 0], SFRD_integrals_mini[..., sel_m]],
+            [None, None],
+            [SFRD_tables_acg, SFRD_tables_mcg],
+            [SFRD_integrals_acg, SFRD_integrals_mcg],
             plt,
             abstol=abs_tol,
             reltol=RELATIVE_TOLERANCE,
             label_test=[True, False],
             xlabels=["redshift", "redshift"],
-            ylabels=["SFRD", "SFRD_mini"],
+            ylabels=["SFRD_acg", "SFRD_mcg"],
         )
 
     print_failure_stats(
-        SFRD_tables,
-        SFRD_integrals,
+        SFRD_tables_acg,
+        SFRD_integrals_acg,
         [z_range],
         abs_tol,
         RELATIVE_TOLERANCE,
-        "SFRD_z",
+        "SFRD_z_acg",
     )
     print_failure_stats(
-        SFRD_tables_mini,
-        SFRD_integrals_mini,
-        [z_range, 10**log10_mturn_range],
+        SFRD_tables_mcg,
+        SFRD_integrals_mcg,
+        [z_range],
         abs_tol,
         RELATIVE_TOLERANCE,
-        "SFRD_z_mini",
+        "SFRD_z_mcg",
     )
 
     np.testing.assert_allclose(
-        SFRD_tables, SFRD_integrals, atol=abs_tol, rtol=RELATIVE_TOLERANCE
+        SFRD_tables_acg, SFRD_integrals_acg, atol=abs_tol, rtol=RELATIVE_TOLERANCE
     )
     np.testing.assert_allclose(
-        SFRD_tables_mini, SFRD_integrals_mini, atol=abs_tol, rtol=RELATIVE_TOLERANCE
+        SFRD_tables_mcg, SFRD_integrals_mcg, atol=abs_tol, rtol=RELATIVE_TOLERANCE
     )
 
 
 @pytest.mark.parametrize("name", options_hmf)
-def test_Nion_z_tables(name, z_range, log10_mturn_range, plt):
+def test_Nion_z_tables(name, z_range, default_global_evolution_mcgs, plt):
     redshift, kwargs = OPTIONS_HMF[name]
+    global_evolution = default_global_evolution_mcgs
     inputs = get_all_options_struct(
         redshift,
-        USE_MINI_HALOS=True,
-        INHOMO_RECO=True,
+        USE_MCGS=True,
+        V_CB_MODEL="AVG-DEBUG",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
         USE_TS_FLUCT=True,
+        ZPRIME_STEP_FACTOR=1.2,  # needed because we need inputs.node_redshifts == global_evolution.node_redshifts
+        M_TURN_STELLAR_FEEDBACK=5.0,
+        node_redshifts=global_evolution.node_redshifts,
         **kwargs,
     )["inputs"]
 
-    z_input, mt_input = np.meshgrid(z_range, log10_mturn_range, indexing="ij")
-    nion_tables, nion_tables_mini = cf.evaluate_Nion_z(
+    nion_tables_acg, nion_tables_mcg = cf.evaluate_Nion_z(
         inputs=inputs.evolve_input_structs(
             USE_INTERPOLATION_TABLES="hmf-interpolation"
         ),
-        redshifts=z_input,
-        log10mturns=mt_input,
+        redshifts=z_range,
+        global_evolution=global_evolution,
     )
-    nion_integrals, nion_integrals_mini = cf.evaluate_Nion_z(
+    nion_integrals_acg, nion_integrals_mcg = cf.evaluate_Nion_z(
         inputs=inputs.evolve_input_structs(
             USE_INTERPOLATION_TABLES="sigma-interpolation"
         ),
-        redshifts=z_input,
-        log10mturns=mt_input,
+        redshifts=z_range,
+        global_evolution=global_evolution,
     )
 
     abs_tol = 2e-6
     if plt == mpl.pyplot:
-        xl = log10_mturn_range.size - 1
-        sel_m = np.linspace(0, xl, num=5).astype(int)
         make_table_comparison_plot(
             [z_range, z_range],
-            [np.array([0]), 10 ** log10_mturn_range[sel_m]],
-            [nion_tables[..., 0], nion_tables_mini[..., sel_m]],
-            [nion_integrals[..., 0], nion_integrals_mini[..., sel_m]],
+            [None, None],
+            [nion_tables_acg, nion_tables_mcg],
+            [nion_integrals_acg, nion_integrals_mcg],
             plt,
             abstol=abs_tol,
             reltol=RELATIVE_TOLERANCE,
             label_test=[True, False],
             xlabels=["redshift", "redshift"],
-            ylabels=["Nion", "Nion_mini"],
+            ylabels=["Nion_acg", "Nion_mcg"],
         )
 
     print_failure_stats(
-        nion_tables,
-        nion_integrals,
+        nion_tables_acg,
+        nion_integrals_acg,
         [z_range],
         abs_tol,
         RELATIVE_TOLERANCE,
-        "SFRD_z",
+        "SFRD_z_acg",
     )
     print_failure_stats(
-        nion_tables_mini,
-        nion_integrals_mini,
-        [z_range, 10**log10_mturn_range],
+        nion_tables_mcg,
+        nion_integrals_mcg,
+        [z_range],
         abs_tol,
         RELATIVE_TOLERANCE,
-        "SFRD_z_mini",
+        "SFRD_z_mcg",
     )
 
     np.testing.assert_allclose(
-        nion_tables, nion_integrals, atol=abs_tol, rtol=RELATIVE_TOLERANCE
+        nion_tables_acg, nion_integrals_acg, atol=abs_tol, rtol=RELATIVE_TOLERANCE
     )
     np.testing.assert_allclose(
-        nion_tables_mini, nion_integrals_mini, atol=abs_tol, rtol=RELATIVE_TOLERANCE
+        nion_tables_mcg, nion_integrals_mcg, atol=abs_tol, rtol=RELATIVE_TOLERANCE
     )
 
 
@@ -508,12 +531,20 @@ def test_Nion_z_tables(name, z_range, log10_mturn_range, plt):
 #       I do not use them here fully, instead calling the integrals directly to avoid parameter changes
 #       Mostly since if we set simulation_options.USE_INTERPOLATION_TABLES=False then the sigma tables aren't used
 #       and it takes forever
-@pytest.mark.parametrize("mini", ["mini", "acg"])
+@pytest.mark.parametrize("use_mcgs", [True, False])
 @pytest.mark.parametrize("R", R_PARAM_LIST)
 @pytest.mark.parametrize("name", options_hmf)
 @pytest.mark.parametrize("intmethod", options_intmethod)
+@pytest.mark.parametrize("use_reionization_photoheating_feedback", [True, False])
 def test_Nion_conditional_tables(
-    name, log10_mturn_range, delta_range, R, mini, intmethod, plt
+    name,
+    delta_range,
+    R,
+    use_mcgs,
+    use_reionization_photoheating_feedback,
+    intmethod,
+    default_global_evolution_mcgs,
+    plt,
 ):
     if intmethod == "FFCOLL":
         if name != "PS":
@@ -523,41 +554,43 @@ def test_Nion_conditional_tables(
                 "FFCOLL TABLES drop sharply at high Mturn, causing failure at 0.1 levels"
             )
 
-    mini_flag = mini == "mini"
     redshift, kwargs = OPTIONS_HMF[name]
+    global_evolution = default_global_evolution_mcgs
     inputs = get_all_options_struct(
         redshift,
-        USE_MINI_HALOS=mini_flag,
-        INHOMO_RECO=True,
+        USE_MCGS=use_mcgs,
+        V_CB_MODEL="AVG-DEBUG" if use_mcgs else "NONE",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
         USE_TS_FLUCT=True,
+        ZPRIME_STEP_FACTOR=1.2,  # needed because we need inputs.node_redshifts == global_evolution.node_redshifts
+        M_TURN_STELLAR_FEEDBACK=5.0,
+        USE_REIONIZATION_PHOTOHEATING_FEEDBACK=use_reionization_photoheating_feedback,
+        INTEGRATION_METHOD_ACGS=OPTIONS_INTMETHOD[intmethod],
+        INTEGRATION_METHOD_MCGS=OPTIONS_INTMETHOD[intmethod],
+        node_redshifts=global_evolution.node_redshifts,
         **kwargs,
     )["inputs"]
 
-    # NOTE: we still pass a 2D array when minihalos are off.
-    #   part of the test is that passing different mturns *doesn't* change
-    #   the integral without minihalos
-    d_input, mt_input = np.meshgrid(delta_range, log10_mturn_range, indexing="ij")
-
-    Nion_tables, Nion_tables_mini = cf.evaluate_Nion_cond(
+    Nion_tables_acg, Nion_tables_mcg = cf.evaluate_Nion_cond(
         inputs=inputs.evolve_input_structs(
-            USE_INTERPOLATION_TABLES="hmf-interpolation"
+            USE_INTERPOLATION_TABLES="hmf-interpolation",
         ),
         redshift=redshift,
         radius=R,
-        densities=d_input,
-        l10mturns_mcg=mt_input,
-        l10mturns_acg=mt_input,
+        densities=delta_range,
+        global_evolution=global_evolution,
     )
 
-    Nion_integrals, Nion_integrals_mini = cf.evaluate_Nion_cond(
+    Nion_integrals_acg, Nion_integrals_mcg = cf.evaluate_Nion_cond(
         inputs=inputs.evolve_input_structs(
-            USE_INTERPOLATION_TABLES="sigma-interpolation"
+            USE_INTERPOLATION_TABLES="sigma-interpolation",
         ),
         redshift=redshift,
         radius=R,
-        densities=d_input,
-        l10mturns_mcg=mt_input,
-        l10mturns_acg=mt_input,
+        densities=delta_range,
+        global_evolution=global_evolution,
     )
 
     # The bilinear interpolation we use underperforms at high mturn due to the sharp
@@ -567,66 +600,84 @@ def test_Nion_conditional_tables(
     abs_tol = 1e-8
 
     if plt == mpl.pyplot:
-        xl = log10_mturn_range.size - 1
-        sel_m = np.linspace(0, xl, num=5).astype(int)
-        Nion_tb_plot = Nion_tables[..., sel_m]
-        Nion_il_plot = Nion_integrals[..., sel_m]
-
-        make_table_comparison_plot(
-            [delta_range, delta_range],
-            [np.array([0]), 10 ** log10_mturn_range[sel_m]],
-            [Nion_tb_plot[..., 0], Nion_tables_mini[..., sel_m]],
-            [Nion_il_plot[..., 0], Nion_integrals_mini[..., sel_m]],
-            plt,
-            abstol=abs_tol,
-            reltol=RELATIVE_TOLERANCE,
-            label_test=[True, False],
-            xlabels=["delta", "delta"],
-            ylabels=["Nion", "Nion_mini"],
-        )
+        if use_mcgs:
+            make_table_comparison_plot(
+                [delta_range, delta_range],
+                [None, None],
+                [Nion_tables_acg, Nion_tables_mcg],
+                [Nion_integrals_acg, Nion_integrals_mcg],
+                plt,
+                abstol=abs_tol,
+                reltol=RELATIVE_TOLERANCE,
+                label_test=[True, False],
+                xlabels=["delta", "delta"],
+                ylabels=["Nion_acg", "Nion_mcg"],
+            )
+        else:
+            make_table_comparison_plot(
+                [delta_range],
+                [None],
+                [Nion_tables_acg],
+                [Nion_integrals_acg],
+                plt,
+                abstol=abs_tol,
+                reltol=RELATIVE_TOLERANCE,
+                label_test=[True],
+                xlabels=["delta"],
+                ylabels=["Nion_acg"],
+            )
 
     sel_delta = get_delta_subset(inputs, redshift, R, delta_range)
 
     print_failure_stats(
-        Nion_tables[sel_delta],
-        Nion_integrals[sel_delta],
-        [delta_range[sel_delta], 10**log10_mturn_range],
+        Nion_tables_acg[sel_delta],
+        Nion_integrals_acg[sel_delta],
+        [delta_range[sel_delta]],
         abs_tol,
         RELATIVE_TOLERANCE,
-        "Nion_c",
+        "Nion_c_acg",
     )
 
-    if mini_flag:
+    if use_mcgs:
         print_failure_stats(
-            Nion_tables_mini[sel_delta],
-            Nion_integrals_mini[sel_delta],
-            [delta_range[sel_delta], 10**log10_mturn_range],
+            Nion_tables_mcg[sel_delta],
+            Nion_integrals_mcg[sel_delta],
+            [delta_range[sel_delta]],
             abs_tol,
             RELATIVE_TOLERANCE,
-            "Nion_c_mini",
+            "Nion_c_mcg",
         )
 
     np.testing.assert_allclose(
-        Nion_tables[sel_delta],
-        Nion_integrals[sel_delta],
+        Nion_tables_acg[sel_delta],
+        Nion_integrals_acg[sel_delta],
         atol=abs_tol,
         rtol=RELATIVE_TOLERANCE,
     )
 
-    np.testing.assert_allclose(
-        Nion_tables_mini[sel_delta],
-        Nion_integrals_mini[sel_delta],
-        atol=abs_tol,
-        rtol=RELATIVE_TOLERANCE,
-    )
+    if use_mcgs:
+        np.testing.assert_allclose(
+            Nion_tables_mcg[sel_delta],
+            Nion_integrals_mcg[sel_delta],
+            atol=abs_tol,
+            rtol=RELATIVE_TOLERANCE,
+        )
 
 
-@pytest.mark.parametrize("mini", ["mini", "acg"])
+@pytest.mark.parametrize("use_mcgs", [True, False])
 @pytest.mark.parametrize("R", R_PARAM_LIST)
 @pytest.mark.parametrize("name", options_hmf)
 @pytest.mark.parametrize("intmethod", options_intmethod)
+@pytest.mark.parametrize("use_reionization_photoheating_feedback", [True, False])
 def test_Xray_conditional_tables(
-    name, log10_mturn_range, delta_range, R, mini, intmethod, plt
+    name,
+    delta_range,
+    R,
+    use_mcgs,
+    use_reionization_photoheating_feedback,
+    intmethod,
+    default_global_evolution_mcgs,
+    plt,
 ):
     if intmethod == "FFCOLL":
         if name != "PS":
@@ -636,50 +687,52 @@ def test_Xray_conditional_tables(
                 "FFCOLL TABLES drop sharply at high Mturn, causing failure at 0.1 levels"
             )
 
-    mini_flag = mini == "mini"
-
     redshift, kwargs = OPTIONS_HMF[name]
+    global_evolution = default_global_evolution_mcgs
     inputs = get_all_options_struct(
         redshift,
-        USE_MINI_HALOS=mini_flag,
-        INHOMO_RECO=True,
+        USE_MCGS=use_mcgs,
+        V_CB_MODEL="AVG-DEBUG" if use_mcgs else "NONE",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
         USE_TS_FLUCT=True,
+        ZPRIME_STEP_FACTOR=1.2,  # needed because we need inputs.node_redshifts == global_evolution.node_redshifts
+        M_TURN_STELLAR_FEEDBACK=5.0,
+        USE_REIONIZATION_PHOTOHEATING_FEEDBACK=use_reionization_photoheating_feedback,
+        INTEGRATION_METHOD_ACGS=OPTIONS_INTMETHOD[intmethod],
+        INTEGRATION_METHOD_MCGS=OPTIONS_INTMETHOD[intmethod],
+        node_redshifts=global_evolution.node_redshifts,
         **kwargs,
     )["inputs"]
 
-    d_input, mt_input = np.meshgrid(delta_range, log10_mturn_range, indexing="ij")
-
     Xray_tables = cf.evaluate_Xray_cond(
         inputs=inputs.evolve_input_structs(
-            USE_INTERPOLATION_TABLES="hmf-interpolation"
+            USE_INTERPOLATION_TABLES="hmf-interpolation",
         ),
         redshift=redshift,
         radius=R,
-        densities=d_input,
-        log10mturns=mt_input,
+        densities=delta_range,
+        global_evolution=global_evolution,
     )
 
     Xray_integrals = cf.evaluate_Xray_cond(
         inputs=inputs.evolve_input_structs(
-            USE_INTERPOLATION_TABLES="sigma-interpolation"
+            USE_INTERPOLATION_TABLES="sigma-interpolation",
         ),
         redshift=redshift,
         radius=R,
-        densities=d_input,
-        log10mturns=mt_input,
+        densities=delta_range,
+        global_evolution=global_evolution,
     )
 
     abs_tol = 0.0
     if plt == mpl.pyplot:
-        xl = log10_mturn_range.size - 1
-        sel_m = np.linspace(0, xl, num=5).astype(int)
-        Xray_tb_plot = Xray_tables[..., sel_m]
-        Xray_il_plot = Xray_integrals[..., sel_m]
         make_table_comparison_plot(
             [delta_range],
-            [10 ** log10_mturn_range[sel_m]],
-            [Xray_tb_plot],
-            [Xray_il_plot],
+            [None],
+            [Xray_tables],
+            [Xray_integrals],
             plt,
             abstol=abs_tol,
             reltol=RELATIVE_TOLERANCE,
@@ -693,7 +746,7 @@ def test_Xray_conditional_tables(
     print_failure_stats(
         Xray_tables[sel_delta],
         Xray_integrals[sel_delta],
-        [delta_range[sel_delta], 10**log10_mturn_range],
+        [delta_range[sel_delta]],
         abs_tol,
         RELATIVE_TOLERANCE,
         "Xray_c",
@@ -707,11 +760,20 @@ def test_Xray_conditional_tables(
     )
 
 
+@pytest.mark.parametrize("use_mcgs", [True, False])
 @pytest.mark.parametrize("R", R_PARAM_LIST)
 @pytest.mark.parametrize("name", options_hmf)
 @pytest.mark.parametrize("intmethod", options_intmethod)
+@pytest.mark.parametrize("use_reionization_photoheating_feedback", [True, False])
 def test_SFRD_conditional_table(
-    name, log10_mturn_range, delta_range, R, intmethod, plt
+    name,
+    delta_range,
+    R,
+    use_mcgs,
+    use_reionization_photoheating_feedback,
+    intmethod,
+    default_global_evolution_mcgs,
+    plt,
 ):
     if intmethod == "FFCOLL":
         if name != "PS":
@@ -720,34 +782,42 @@ def test_SFRD_conditional_table(
             pytest.xfail("FFCOLL TABLES drop sharply at high Mturn, causing failure")
 
     redshift, kwargs = OPTIONS_HMF[name]
+    global_evolution = default_global_evolution_mcgs
     inputs = get_all_options_struct(
         redshift,
-        USE_MINI_HALOS=True,
-        INHOMO_RECO=True,
+        USE_MCGS=use_mcgs,
+        V_CB_MODEL="AVG-DEBUG" if use_mcgs else "NONE",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
         USE_TS_FLUCT=True,
+        ZPRIME_STEP_FACTOR=1.2,  # needed because we need inputs.node_redshifts == global_evolution.node_redshifts
+        M_TURN_STELLAR_FEEDBACK=5.0,
+        USE_REIONIZATION_PHOTOHEATING_FEEDBACK=use_reionization_photoheating_feedback,
+        INTEGRATION_METHOD_ACGS=OPTIONS_INTMETHOD[intmethod],
+        INTEGRATION_METHOD_MCGS=OPTIONS_INTMETHOD[intmethod],
+        node_redshifts=global_evolution.node_redshifts,
         **kwargs,
     )["inputs"]
 
-    d_input, mt_input = np.meshgrid(delta_range, log10_mturn_range, indexing="ij")
-
-    SFRD_tables, SFRD_tables_mini = cf.evaluate_SFRD_cond(
+    SFRD_tables_acg, SFRD_tables_mcg = cf.evaluate_SFRD_cond(
         inputs=inputs.evolve_input_structs(
-            USE_INTERPOLATION_TABLES="hmf-interpolation"
+            USE_INTERPOLATION_TABLES="hmf-interpolation",
         ),
         radius=R,
         redshift=redshift,
-        densities=d_input,
-        log10mturns=mt_input,
+        densities=delta_range,
+        global_evolution=global_evolution,
     )
 
-    SFRD_integrals, SFRD_integrals_mini = cf.evaluate_SFRD_cond(
+    SFRD_integrals_acg, SFRD_integrals_mcg = cf.evaluate_SFRD_cond(
         inputs=inputs.evolve_input_structs(
-            USE_INTERPOLATION_TABLES="sigma-interpolation"
+            USE_INTERPOLATION_TABLES="sigma-interpolation",
         ),
         radius=R,
         redshift=redshift,
-        densities=d_input,
-        log10mturns=mt_input,
+        densities=delta_range,
+        global_evolution=global_evolution,
     )
 
     # The bilinear interpolation we use underperforms at high mturn due to the sharp
@@ -755,53 +825,70 @@ def test_SFRD_conditional_table(
     # rather than a level we expect from interp tables remedies this for now.
     # TODO: In future we should investigate cubic splines etc.
     abs_tol = 1e-8
+
     if plt == mpl.pyplot:
-        xl = log10_mturn_range.size - 1
-        sel_m = np.linspace(0, xl, num=5).astype(int)
-        make_table_comparison_plot(
-            [delta_range, delta_range],
-            [np.array([0]), 10 ** log10_mturn_range[sel_m]],
-            [SFRD_tables[:, 0], SFRD_tables_mini[..., sel_m]],
-            [SFRD_integrals[:, 0], SFRD_integrals_mini[..., sel_m]],
-            plt,
-            abstol=abs_tol,
-            reltol=RELATIVE_TOLERANCE,
-            label_test=[True, False],
-            xlabels=["delta", "delta"],
-            ylabels=["SFRD", "SFRD_mini"],
-        )
+        if use_mcgs:
+            make_table_comparison_plot(
+                [delta_range, delta_range],
+                [None, None],
+                [SFRD_tables_acg, SFRD_tables_mcg],
+                [SFRD_integrals_acg, SFRD_integrals_mcg],
+                plt,
+                abstol=abs_tol,
+                reltol=RELATIVE_TOLERANCE,
+                label_test=[True, False],
+                xlabels=["delta", "delta"],
+                ylabels=["SFRD_acg", "SFRD_mcg"],
+            )
+        else:
+            make_table_comparison_plot(
+                [delta_range],
+                [None],
+                [SFRD_tables_acg],
+                [SFRD_integrals_acg],
+                plt,
+                abstol=abs_tol,
+                reltol=RELATIVE_TOLERANCE,
+                label_test=[True],
+                xlabels=["delta"],
+                ylabels=["SFRD_acg"],
+            )
 
     sel_delta = get_delta_subset(inputs, redshift, R, delta_range)
 
     print_failure_stats(
-        SFRD_tables[sel_delta],
-        SFRD_integrals[sel_delta],
+        SFRD_tables_acg[sel_delta],
+        SFRD_integrals_acg[sel_delta],
         [delta_range[sel_delta]],
         abs_tol,
         RELATIVE_TOLERANCE,
-        "SFRD_c",
-    )
-    print_failure_stats(
-        SFRD_tables_mini[sel_delta],
-        SFRD_integrals_mini[sel_delta],
-        [delta_range[sel_delta], 10**log10_mturn_range],
-        abs_tol,
-        RELATIVE_TOLERANCE,
-        "SFRD_c_mini",
+        "SFRD_c_acg",
     )
 
+    if use_mcgs:
+        print_failure_stats(
+            SFRD_tables_mcg[sel_delta],
+            SFRD_integrals_mcg[sel_delta],
+            [delta_range[sel_delta]],
+            abs_tol,
+            RELATIVE_TOLERANCE,
+            "SFRD_c_mcg",
+        )
+
     np.testing.assert_allclose(
-        SFRD_tables[sel_delta],
-        SFRD_integrals[sel_delta],
+        SFRD_tables_acg[sel_delta],
+        SFRD_integrals_acg[sel_delta],
         atol=abs_tol,
         rtol=RELATIVE_TOLERANCE,
     )
-    np.testing.assert_allclose(
-        SFRD_tables_mini[sel_delta],
-        SFRD_integrals_mini[sel_delta],
-        atol=abs_tol,
-        rtol=RELATIVE_TOLERANCE,
-    )
+
+    if use_mcgs:
+        np.testing.assert_allclose(
+            SFRD_tables_mcg[sel_delta],
+            SFRD_integrals_mcg[sel_delta],
+            atol=abs_tol,
+            rtol=RELATIVE_TOLERANCE,
+        )
 
 
 INTEGRAND_OPTIONS = ["sfrd", "n_ion"]
@@ -811,70 +898,72 @@ INTEGRAND_OPTIONS = ["sfrd", "n_ion"]
 @pytest.mark.parametrize("name", options_hmf)
 @pytest.mark.parametrize("integrand", INTEGRAND_OPTIONS)
 def test_conditional_integral_methods(
-    R, log10_mturn_range, delta_range, name, integrand, plt
+    R, delta_range, name, integrand, default_global_evolution_mcgs, plt
 ):
     redshift, kwargs = OPTIONS_HMF[name]
+    global_evolution = default_global_evolution_mcgs
     inputs = get_all_options_struct(
         redshift,
-        USE_MINI_HALOS=True,
-        INHOMO_RECO=True,
+        USE_MCGS=True,
+        V_CB_MODEL="AVG-DEBUG",
+        POWER_SPECTRUM="EH",
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
         USE_TS_FLUCT=True,
+        ZPRIME_STEP_FACTOR=1.2,  # needed because we need inputs.node_redshifts == global_evolution.node_redshifts
+        M_TURN_STELLAR_FEEDBACK=5.0,
+        node_redshifts=global_evolution.node_redshifts,
         **kwargs,
     )["inputs"]
 
-    d_input, mt_input = np.meshgrid(delta_range, log10_mturn_range, indexing="ij")
-
-    integrals = []
-    integrals_mini = []
+    integrals_acg = []
+    integrals_mcg = []
     for method in ["GSL-QAG", "GAUSS-LEGENDRE", "GAMMA-APPROX"]:
         print(f"Starting method {method}", flush=True)
         if name != "PS" and method == "GAMMA-APPROX":
             continue
 
         inputs = inputs.evolve_input_structs(
-            INTEGRATION_METHOD_ATOMIC=method,
-            INTEGRATION_METHOD_MINI=method,
+            INTEGRATION_METHOD_ACGS=method,
+            INTEGRATION_METHOD_MCGS=method,
         )
 
         if "sfr" in integrand:
-            buf, buf_mini = cf.evaluate_SFRD_cond(
+            buf_acg, buf_mcg = cf.evaluate_SFRD_cond(
                 inputs=inputs,
                 redshift=redshift,
                 radius=R,
-                densities=d_input,
-                log10mturns=mt_input,
+                densities=delta_range,
+                global_evolution=global_evolution,
             )
         else:
-            buf, buf_mini = cf.evaluate_Nion_cond(
+            buf_acg, buf_mcg = cf.evaluate_Nion_cond(
                 inputs=inputs,
                 redshift=redshift,
                 radius=R,
-                densities=d_input,
-                l10mturns_acg=mt_input,
-                l10mturns_mcg=mt_input,
+                densities=delta_range,
+                global_evolution=global_evolution,
             )
-        integrals.append(buf)
-        integrals_mini.append(buf_mini)
+        integrals_acg.append(buf_acg)
+        integrals_mcg.append(buf_mcg)
 
     abs_tol = 1e-6  # minimum = exp(-40) ~1e-18
     if plt == mpl.pyplot:
-        xl = log10_mturn_range.size - 1
-        sel_m = np.linspace(0, xl, num=5).astype(int)
-        iplot = [i[..., sel_m] if i.ndim == 2 else i for i in integrals]
-        iplot_mini = [i[..., sel_m] for i in integrals_mini]
+        iplot_acg = [i[:, None] if i.ndim == 1 else i for i in integrals_acg]
+        iplot_mcg = [i[:, None] if i.ndim == 1 else i for i in integrals_mcg]
         make_integral_comparison_plot(
             delta_range,
-            10 ** log10_mturn_range[sel_m],
-            iplot,
-            iplot_mini,
+            None,
+            iplot_acg,
+            iplot_mcg,
             plt,
         )
 
     np.testing.assert_allclose(
-        integrals[1], integrals[0], atol=abs_tol, rtol=RELATIVE_TOLERANCE
+        integrals_acg[1], integrals_acg[0], atol=abs_tol, rtol=RELATIVE_TOLERANCE
     )
     np.testing.assert_allclose(
-        integrals_mini[1], integrals_mini[0], atol=abs_tol, rtol=RELATIVE_TOLERANCE
+        integrals_mcg[1], integrals_mcg[0], atol=abs_tol, rtol=RELATIVE_TOLERANCE
     )
 
 
@@ -930,6 +1019,8 @@ def make_integral_comparison_plot(x1, x2, integral_list, integral_list_second, p
         if len(i_first.shape) == 1:
             i_first = i_first[:, None]
             comparison = integral_list[0][:, None]
+        if len(i_second.shape) == 1:
+            i_second = i_second[:, None]
         for j in range(i_first.shape[1]):
             axs[0, 0].semilogy(
                 x1, i_first[:, j], color=f"C{j:d}", linestyle=styles[i], linewidth=2

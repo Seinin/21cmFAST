@@ -9,18 +9,18 @@ import h5py
 import numpy as np
 
 from .. import __version__
-from ..c_21cmfast import lib
 from ..io import h5
 from ..io.caching import CacheConfig
 from ..wrapper.arrays import Array
-from ..wrapper.cfuncs import evaluate_Nion_z
 from ..wrapper.inputs import InputParameters
 from ..wrapper.outputs import (
     BrightnessTemp,
-    HaloBox,
+    EmissivityFields,
     IonizedBox,
+    PerturbedField,
     TsBox,
 )
+from ._global_initialization import c_state
 from .coeval import _redshift_loop_generator, _setup_ics_and_pfs_for_scrolling
 
 
@@ -37,7 +37,7 @@ def compute_global_reionization_at_z(
     ----------
     inputs : :class:`~InputParameters`
         The input parameters specifying the run. Since this may be the first box
-        to use the astro params/flags, it is needed when we have not computed a TsBox or HaloBox.
+        to use the astro params/flags, it is needed when we have not computed a TsBox or EmissivityFields.
     previous_ionize_box: :class:`IonizedBox`
         An ionized box at higher redshift.
     spin_temp: :class:`TsBox` or None, optional
@@ -50,49 +50,81 @@ def compute_global_reionization_at_z(
     :class:`~IonizedBox` :
         An object containing the ionized box data.
     """
+    from ..wrapper.cfuncs import compute_mturns, evaluate_Nion_z
+
     box = IonizedBox.new(inputs=inputs, redshift=redshift)
     shape = (1, 1, 1)
 
     if spin_temp is None:
         # We compute Q_HI very similarly as in SpinTemperatureBox.c.
-        nion, _ = evaluate_Nion_z(
-            inputs=inputs,
-            redshifts=np.asarray(redshift),
-            # I just put here an arbitrary number because we currently don't allow to have mini-halos when USE_TS_FLUCT=False.
-            # TODO: should this limitation be relaxed in the future?
-            log10mturns=np.asarray(5.0),
+        # TODO: We currently don't allow to have mini-halos when USE_TS_FLUCT=False.
+        #       This limitation however should be relaxed in the future, see https://github.com/21cmfast/21cmFAST/issues/600.
+        #       When that happens, note that the call below to evaluate_Nion_z calls run_global_evolution,
+        #       so be careful to avoid infinite recursion!
+        # TODO: we compute Nion below with no reionization feedback, since reionization feedback would make the ACG turnover mass
+        # to depend on the simulation's fields (specifically, on ionisation_rate_G12 and z_reion). If we hadn't done this, the ACG turnover mass will
+        # be evaluated from running a global evolution, causing an inifinite recursion! This might be fixed by passing the "correct" turnover mass
+        # to evaluate_Nion_z, but I am not sure it worths the effort, since this tricky situation happens only when the user runs a global evolution
+        # with USE_TS_FLUCT=False, which is kinda pointless because it would yield the wrong global 21-cm signal. Having said that, it should be noted
+        # that also with USE_TS_FLUCT=True, the ACG turnover mass is currently ALWAYS evaluated in SpinTemperatureBox.c with no reionization feedback,
+        # (see https://github.com/21cmfast/21cmFAST/issues/470).
+        inputs_no_reionization_feedback = inputs.evolve_input_structs(
+            USE_REIONIZATION_PHOTOHEATING_FEEDBACK=False
         )
-        if inputs.matter_options.SOURCE_MODEL == "CONST-ION-EFF":
-            ion_eff_factor = inputs.astro_params.HII_EFF_FACTOR
-        else:
-            ion_eff_factor = (
-                pow(10.0, inputs.astro_params.F_STAR10)
-                * pow(10.0, inputs.astro_params.F_ESC10)
-                * inputs.astro_params.POP2_ION
-            )
-        Q_HI = 1.0 - ion_eff_factor * nion
+        nion, _ = evaluate_Nion_z(
+            inputs=inputs_no_reionization_feedback,
+            redshifts=np.asarray(redshift),
+        )
+        Q_HI = 1.0 - nion
+        # We don't need J_LW_21 because we currently don't allow to have mini-halos when USE_TS_FLUCT=False.
+        # TODO: this limitation will be relaxed in the future, see https://github.com/21cmfast/21cmFAST/issues/600
+        J_LW_21 = 0.0
     else:
         Q_HI = spin_temp.Q_HI
+        J_LW_21 = np.squeeze(spin_temp.J_21_LW) if spin_temp.has("J_21_LW") else 0.0
 
     # TODO: I think a more accurate global Q_HI can be achieved by solving an ODE that includes also the recombination rate
-    Q_HI = Q_HI if Q_HI > 0.0 else 0.0
+    Q_HI = max(0.0, Q_HI)
 
     # A crude way to estimate the global photoionization rate
-    try:
-        dQdz = (Q_HI - previous_ionized_box.neutral_fraction.value) / (
-            redshift - previous_ionized_box.redshift
-        )
-    except TypeError:
-        dQdz = 0.0
+    dQdz = 0.0
+    if previous_ionized_box.has("neutral_fraction"):
+        try:
+            dQdz = (Q_HI - previous_ionized_box.neutral_fraction) / (
+                redshift - previous_ionized_box.redshift
+            )
+        except TypeError:
+            # No previous redshift to difference against.
+            dQdz = 0.0
     dzdt = -(1.0 + redshift) * inputs.cosmo_params.cosmo.H(redshift)
     ionisation_rate_G12 = np.abs(dQdz * dzdt)
+    ionisation_rate_G12 = np.squeeze(ionisation_rate_G12.to("1/s").value)
+    ionisation_rate_G12 *= 1e12  # convert to units of 10^{-12} s^{-1}
     # TODO: is there a more clever way to estimate global z_reion?
     z_reion = -1.0 if Q_HI > 0.0 else redshift
+
+    # Global v_cb is determined according to V_CB_MODEL
+    match inputs.matter_options.V_CB_MODEL:
+        case "NONE":
+            v_cb = 0.0
+        case "AVG-AUTO" | "FLUCTS":
+            v_cb = inputs.cosmo_tables.V_CB_AVG
+        case "AVG-DEBUG":
+            v_cb = inputs.astro_params.V_CB_AVG_DEBUG
+
+    M_turn_acg, M_turn_mcg = compute_mturns(
+        inputs=inputs,
+        redshifts=redshift,
+        J_LW_21=J_LW_21,
+        v_cb=v_cb,
+        ionisation_rate_G12=ionisation_rate_G12,
+        z_reion=z_reion,
+    )
 
     # Now initialize the output box with the global values!
     required_arrays = {
         "neutral_fraction": Q_HI,
-        "ionisation_rate_G12": ionisation_rate_G12.to("1/s"),
+        "ionisation_rate_G12": ionisation_rate_G12,
         "z_reion": z_reion,
     }
     for name, val in required_arrays.items():
@@ -103,6 +135,9 @@ def compute_global_reionization_at_z(
             .initialize()
             .with_value(val=val * np.ones(shape)),
         )
+    box.log10_mturn_ave_acg = np.log10(M_turn_acg)
+    if M_turn_mcg is not None:
+        box.log10_mturn_ave_mcg = np.log10(M_turn_mcg)
     return box
 
 
@@ -127,13 +162,14 @@ class GlobalEvolution:
     def get_fields(cls, inputs: InputParameters) -> tuple:
         """Get a list of the names of the available fields in the simulation."""
         possible_outputs = [
+            PerturbedField.new(inputs, redshift=0),
+            EmissivityFields.new(inputs, redshift=0),
+            IonizedBox.new(inputs, redshift=0),
             BrightnessTemp.new(inputs, redshift=0),
         ]
         if inputs.astro_options.USE_TS_FLUCT:
             possible_outputs.append(TsBox.new(inputs, redshift=0))
-        if inputs.matter_options.lagrangian_source_grid:
-            possible_outputs.append(HaloBox.new(inputs, redshift=0))
-        field_names = ("density", "neutral_fraction", "ionisation_rate_G12")
+        field_names = ("log10_mturn_acg", "log10_mturn_mcg")
         for output in possible_outputs:
             field_names += tuple(output.arrays.keys())
         return field_names
@@ -213,8 +249,9 @@ class GlobalEvolution:
 
             kwargs["inputs"] = h5.read_inputs(fl, safe=safe)
 
-            glb = fl["quantities"]
-            kwargs["quantities"] = {k: glb[k][...] for k in glb}
+            kwargs["quantities"] = h5._read_box_quantities(
+                fl["quantities"], fl["InputParameters"]
+            )
 
         return cls(**kwargs)
 
@@ -232,7 +269,7 @@ def run_global_evolution(
     source_model: str | None = None,
     progressbar: bool = False,
     overdensity_z0: float | None = None,
-):
+) -> GlobalEvolution:
     r"""
     Compute the global evolution of all the fields in the simulation.
 
@@ -308,17 +345,19 @@ def run_global_evolution(
 
     new_input_kwargs = {
         "HIRES_TO_LOWRES_FACTOR": None,  # we set below DIM=HII_DIM=1
+        "LOWRES_CELL_SIZE_MPC": None,  # we set below to be equal to BOX_LEN since we have only one cell
         "DIM": 1,  # we need only one cell
         "HII_DIM": 1,  # we need only one cell
         "BOX_LEN": 1e6,  # we need a huge box/cell in order to simulate the global evolution
         "SOURCE_MODEL": source_model,
         "PERTURB_ALGORITHM": "LINEAR",  # no need to do 2LPT
         "USE_INTERPOLATION_TABLES": "sigma-interpolation",  # only need sigma interpolation tables (hmf integrals are evaluated once per snapshot, without interpolation)
-        "INTEGRATION_METHOD_ATOMIC": "GSL-QAG",  # due to above, we ought to use gsl, and not gauss-legendre (BUG?)
-        "INTEGRATION_METHOD_MINI": "GSL-QAG",
+        "INTEGRATION_METHOD_ACGS": "GSL-QAG",  # due to above, we ought to use gsl, and not gauss-legendre (BUG?)
+        "INTEGRATION_METHOD_MCGS": "GSL-QAG",
         "USE_UPPER_STELLAR_TURNOVER": False,  # no upper stellar turnover without discrete halos
         "USE_EXP_FILTER": False,  # we don't run reionization module, so we can leave this parameter on False for all source models
         "KEEP_3D_VELOCITIES": False,  # we don't need any velocities
+        "USE_FFTW_WISDOM": False,  # we don't do FFT when we have just one cell
         "PHOTON_CONS_TYPE": "no-photoncons",  # we don't do photon conservation
     }
     inputs_one_cell = inputs.evolve_input_structs(**new_input_kwargs)
@@ -334,43 +373,57 @@ def run_global_evolution(
 
     prev_coeval = None
 
-    iokw = {"cache": None, "regenerate": True, "free_cosmo_tables": False}
+    iokw = {
+        "cache": None,
+        "regenerate": True,
+    }
 
-    (
-        initial_conditions,
-        perturbed_fields,
-        halofield_list,
-        photon_nonconservation_data,
-    ) = _setup_ics_and_pfs_for_scrolling(
-        all_redshifts=inputs_one_cell.node_redshifts,
-        inputs=inputs_one_cell,
-        initial_conditions=None,
-        write=CacheConfig.off(),
-        progressbar=progressbar,
-        overdensity_z0=overdensity_z0,
-        **iokw,
-    )
+    # The one-cell inputs are deliberately different to those we were given, so hold
+    # them open for the whole scrolling calculation: the calls below then share a
+    # single scope instead of each rebuilding the backend, and the caller's own
+    # backend state is handed back when we're done.
+    with c_state(inputs_one_cell):
+        (
+            initial_conditions,
+            perturbed_fields,
+            halofield_list,
+            photon_nonconservation_data,
+        ) = _setup_ics_and_pfs_for_scrolling(
+            all_redshifts=inputs_one_cell.node_redshifts,
+            inputs=inputs_one_cell,
+            initial_conditions=None,
+            write=CacheConfig.off(),
+            progressbar=progressbar,
+            overdensity_z0=overdensity_z0,
+            **iokw,
+        )
 
-    for iz, coeval in _redshift_loop_generator(
-        inputs=inputs_one_cell,
-        initial_conditions=initial_conditions,
-        all_redshifts=inputs_one_cell.node_redshifts,
-        perturbed_field=perturbed_fields,
-        halofield_list=halofield_list,
-        write=CacheConfig.off(),
-        cleanup=True,
-        progressbar=progressbar,
-        photon_nonconservation_data=photon_nonconservation_data,
-        init_coeval=prev_coeval,
-        iokw=iokw,
-    ):
-        for quantity in global_evolution.quantities:
-            global_evolution.quantities[quantity][iz] = np.mean(
-                getattr(coeval, quantity)
-            )
+        for iz, coeval in _redshift_loop_generator(
+            inputs=inputs_one_cell,
+            initial_conditions=initial_conditions,
+            all_redshifts=inputs_one_cell.node_redshifts,
+            perturbed_field=perturbed_fields,
+            halofield_list=halofield_list,
+            write=CacheConfig.off(),
+            progressbar=progressbar,
+            photon_nonconservation_data=photon_nonconservation_data,
+            init_coeval=prev_coeval,
+            iokw=iokw,
+        ):
+            for quantity in global_evolution.quantities:
+                if quantity == "log10_mturn_acg":
+                    global_evolution.quantities[quantity][iz] = (
+                        coeval.ionized_box.log10_mturn_ave_acg
+                    )
+                elif quantity == "log10_mturn_mcg":
+                    global_evolution.quantities[quantity][iz] = (
+                        coeval.ionized_box.log10_mturn_ave_mcg
+                    )
+                else:
+                    global_evolution.quantities[quantity][iz] = np.mean(
+                        getattr(coeval, quantity)
+                    )
 
-        prev_coeval = coeval
-
-    lib.Free_cosmo_tables_global()
+            prev_coeval = coeval
 
     return global_evolution

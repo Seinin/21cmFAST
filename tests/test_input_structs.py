@@ -1,10 +1,12 @@
 """Unit tests for input structures."""
 
 import pickle
+from collections import OrderedDict
 from itertools import chain
 from typing import Any, ClassVar
 
 import pytest
+from astropy.cosmology import Planck15, Planck18
 
 from py21cmfast import (
     AstroOptions,
@@ -20,6 +22,7 @@ from py21cmfast.input_serialization import (
     deserialize_inputs,
     prepare_inputs_for_serialization,
 )
+from py21cmfast.wrapper import inputs as inputs_module
 from py21cmfast.wrapper.inputs import CosmoTables, Table1D
 
 _TEMPLATES = tmpl.list_templates()
@@ -98,7 +101,7 @@ class TestInputStructSubclasses:
         assert self.cosmo == c4
 
         # Make sure the c data gets loaded fine.
-        assert c4.cstruct.hlittle == self.cosmo.cstruct.hlittle
+        assert c4._cstruct.hlittle == self.cosmo._cstruct.hlittle
 
     def test_asdict(self):
         """Test the asdict() method works."""
@@ -195,31 +198,96 @@ class TestCosmoParams:
         with pytest.raises(ValueError, match="Cannot set both SIGMA_8 and A_s!"):
             CosmoParams(SIGMA_8=self.sigma_8, A_s=self.A_s)
 
+    def test_cosmo_shared_between_equal_instances(self):
+        """Test that instances with the same parameters share one astropy cosmology."""
+        assert CosmoParams().cosmo is CosmoParams().cosmo
+
+        cosmo = CosmoParams(hlittle=0.7).cosmo
+        assert cosmo is not CosmoParams().cosmo
+        assert cosmo.H0.value == pytest.approx(70.0, rel=1e-12)
+
+    def test_cosmo_uses_base_cosmo(self):
+        """Test that the shared cosmology is built from the right base cosmology."""
+        p15 = CosmoParams.from_astropy(Planck15)
+        p18 = CosmoParams(hlittle=p15.hlittle, OMm=p15.OMm, OMb=p15.OMb)
+
+        assert p15.cosmo.name == Planck15.name
+        assert p18.cosmo.name == Planck18.name
+        assert p15.cosmo is not p18.cosmo
+
+    def test_cosmo_cache_is_bounded(self, monkeypatch):
+        """Test that sweeping over parameters doesn't grow the cosmology cache forever."""
+        monkeypatch.setattr(inputs_module, "_SHARED_COSMOLOGIES", OrderedDict())
+        monkeypatch.setattr(inputs_module, "_SHARED_COSMOLOGIES_MAXSIZE", 2)
+
+        cosmos = [CosmoParams(hlittle=h).cosmo for h in (0.6, 0.65, 0.7)]
+
+        assert len(inputs_module._SHARED_COSMOLOGIES) == 2
+        assert CosmoParams(hlittle=0.7).cosmo is cosmos[-1]
+
+
+class TestAstroParams:
+    """Tests of AstroParams."""
+
 
 class TestAstroOptions:
     """Tests of AstroOptions."""
+
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({"PHOTON_CONS_TYPE": "z-photoncons"}, {"PHOTON_CONS_TYPE": 1}),
+            ({"PHOTON_CONS_TYPE": "alpha-photoncons"}, {"PHOTON_CONS_TYPE": 2}),
+            ({"PHOTON_CONS_TYPE": "f-photoncons"}, {"PHOTON_CONS_TYPE": 3}),
+            (
+                {"USE_EXP_FILTER": False, "HII_FILTER": "gaussian"},
+                {"HII_FILTER": 2},
+            ),
+            (
+                {"USE_EXP_FILTER": False, "HEAT_FILTER": "sharp-k"},
+                {"HEAT_FILTER": 1},
+            ),
+            (
+                {"INTEGRATION_METHOD_ACGS": "GSL-QAG"},
+                {"INTEGRATION_METHOD_ACGS": 0},
+            ),
+            (
+                {"INTEGRATION_METHOD_MCGS": "GAMMA-APPROX"},
+                {"INTEGRATION_METHOD_MCGS": 2},
+            ),
+        ],
+    )
+    def test_enum_options_to_cdict(
+        self, kwargs: dict[str, Any], expected: dict[str, int]
+    ):
+        """Check enum-like option fields are mapped to their expected integer values."""
+        options = AstroOptions(**kwargs)
+        for key, val in expected.items():
+            assert options.cdict[key] == val
 
     # Testing all the AstroOptions dependencies, including emitted warnings
     def test_bad_inputs(self):
         """Test possible exceptions when creating the object."""
         with pytest.raises(
             ValueError,
-            match="You have set USE_MINI_HALOS to True but INHOMO_RECO is False!",
+            match="You have set USE_MCGS to True but RECOMB_MODEL is 'none'!",
         ):
-            AstroOptions(USE_MINI_HALOS=True, USE_TS_FLUCT=True, INHOMO_RECO=False)
+            AstroOptions(USE_MCGS=True, USE_TS_FLUCT=True, RECOMB_MODEL="none")
 
         with pytest.raises(
             ValueError,
-            match="You have set USE_MINI_HALOS to True but USE_TS_FLUCT is False!",
+            match="You have set USE_MCGS to True but USE_TS_FLUCT is False!",
         ):
-            AstroOptions(USE_MINI_HALOS=True, INHOMO_RECO=True, USE_TS_FLUCT=False)
+            AstroOptions(
+                USE_MCGS=True, RECOMB_MODEL="inhomogeneous", USE_TS_FLUCT=False
+            )
 
-        msg = r"USE_MINI_HALOS is not compatible with the redshift-based"
+        msg = r"USE_MCGS is not compatible with the redshift-based"
         with pytest.raises(ValueError, match=msg):
             AstroOptions(
                 PHOTON_CONS_TYPE="z-photoncons",
-                USE_MINI_HALOS=True,
-                INHOMO_RECO=True,
+                USE_MCGS=True,
+                RECOMB_MODEL="inhomogeneous",
                 USE_TS_FLUCT=True,
             )
 
@@ -233,6 +301,31 @@ class TestAstroOptions:
             match="USE_EXP_FILTER can only be used with a real-space tophat HII_FILTER==0",
         ):
             AstroOptions(USE_EXP_FILTER=True, HII_FILTER="sharp-k")
+
+    @pytest.mark.parametrize("use_mcgs", [True, False])
+    def test_use_reionization_photoheating_feedback_default(self, use_mcgs):
+        """Test that USE_REIONIZATION_PHOTOHEATING_FEEDBACK defaults to the correct value based on USE_MCGS."""
+        opts = AstroOptions(
+            USE_MCGS=use_mcgs,
+            RECOMB_MODEL="inhomogeneous",
+            USE_TS_FLUCT=True,
+        )
+        assert opts.USE_MCGS == opts.USE_REIONIZATION_PHOTOHEATING_FEEDBACK
+
+    def test_recomb_model_choices_valid(self):
+        """Test that only valid RECOMB_MODEL choices are accepted."""
+        with pytest.raises(ValueError, match="RECOMB_MODEL must be one of"):
+            AstroOptions(RECOMB_MODEL="invalid")
+
+    def test_recomb_model_homo_with_cell_recomb_false(self):
+        """Test error when RECOMB_MODEL is 'homogeneous' but CELL_RECOMB is False."""
+        with pytest.raises(
+            ValueError,
+            match="CELL_RECOMB cannot be False when RECOMB_MODEL is 'homogeneous'!",
+        ):
+            AstroOptions(
+                RECOMB_MODEL="homogeneous", CELL_RECOMB=False, USE_EXP_FILTER=False
+            )
 
 
 class TestSimulationOptions:
@@ -372,6 +465,34 @@ class TestSimulationOptions:
 class TestMatterOptions:
     """Tests of the MatterOptions class."""
 
+    @pytest.mark.parametrize(
+        ("kwargs", "expected"),
+        [
+            ({"HMF": "PS"}, {"HMF": 0}),
+            ({"HMF": "DELOS", "SOURCE_MODEL": "E-INTEGRAL"}, {"HMF": 4}),
+            ({"POWER_SPECTRUM": "CLASS"}, {"POWER_SPECTRUM": 5}),
+            (
+                {
+                    "USE_INTERPOLATION_TABLES": "sigma-interpolation",
+                    "SOURCE_MODEL": "E-INTEGRAL",
+                },
+                {"USE_INTERPOLATION_TABLES": 1},
+            ),
+            ({"SAMPLE_METHOD": "PARTITION"}, {"SAMPLE_METHOD": 2}),
+            ({"FILTER": "gaussian"}, {"FILTER": 2}),
+            ({"HALO_FILTER": "sharp-k"}, {"HALO_FILTER": 1}),
+            ({"PERTURB_ALGORITHM": "LINEAR"}, {"PERTURB_ALGORITHM": 0}),
+            ({"SOURCE_MODEL": "DEXM-ESF"}, {"SOURCE_MODEL": 3}),
+        ],
+    )
+    def test_enum_options_to_cdict(
+        self, kwargs: dict[str, Any], expected: dict[str, int]
+    ):
+        """Check enum-like option fields are mapped to their expected integer values."""
+        options = MatterOptions(**kwargs)
+        for key, val in expected.items():
+            assert options.cdict[key] == val
+
     def test_bad_inputs(self):
         """Test that exceptions are raised for bad inputs."""
         msg = r"SOURCE_MODEL settings using the halo sampler require the use of HMF interpolation tables."
@@ -381,13 +502,18 @@ class TestMatterOptions:
                 USE_INTERPOLATION_TABLES="sigma-interpolation",
             )
 
-        msg = r"Can only use 'CLASS' power spectrum with relative velocities"
+        msg = r"When using V_CB_MODEL='FLUCTS', you must use POWER_SPECTRUM = 'CLASS'!"
         with pytest.raises(ValueError, match=msg):
-            MatterOptions(USE_RELATIVE_VELOCITIES=True, POWER_SPECTRUM="EH")
+            MatterOptions(V_CB_MODEL="FLUCTS", POWER_SPECTRUM="EH")
 
         msg = r"The conditional mass functions requied for the discrete halo field"
         with pytest.raises(NotImplementedError, match=msg):
             MatterOptions(SOURCE_MODEL="CHMF-SAMPLER", HMF="WATSON")
+
+    def test_v_cb_model_choices_valid(self):
+        """Test that only valid V_CB_MODEL choices are accepted."""
+        with pytest.raises(ValueError, match="V_CB_MODEL must be one of"):
+            MatterOptions(V_CB_MODEL="invalid")
 
 
 class TestInputParameters:
@@ -396,12 +522,16 @@ class TestInputParameters:
     EXCEPTION_CASES: ClassVar = [
         (
             ValueError,
-            "SOURCE_MODEL == 'CONST-ION-EFF' is not compatible with USE_MINI_HALOS=True",
+            "SOURCE_MODEL == 'CONST-ION-EFF' is not compatible with USE_MCGS=True",
             {
-                "matter_options": MatterOptions(SOURCE_MODEL="CONST-ION-EFF"),
+                "matter_options": MatterOptions(
+                    SOURCE_MODEL="CONST-ION-EFF",
+                    V_CB_MODEL="FLUCTS",
+                    POWER_SPECTRUM="CLASS",
+                ),
                 "astro_options": AstroOptions(
-                    USE_MINI_HALOS=True,
-                    INHOMO_RECO=True,
+                    USE_MCGS=True,
+                    RECOMB_MODEL="inhomogeneous",
                     USE_TS_FLUCT=True,
                     USE_EXP_FILTER=False,
                     USE_UPPER_STELLAR_TURNOVER=False,
@@ -459,15 +589,60 @@ class TestInputParameters:
                 ),
             },
         ),
+        # CONST-ION-EFF with the default HMF also triggers the EPS advisory.
+        pytest.param(
+            NotImplementedError,
+            "USE_REIONIZATION_PHOTOHEATING_FEEDBACK is not yet compatible with SOURCE_MODEL == CONST-ION-EFF",
+            {
+                "matter_options": MatterOptions(
+                    SOURCE_MODEL="CONST-ION-EFF",
+                ),
+                "astro_options": AstroOptions(
+                    USE_REIONIZATION_PHOTOHEATING_FEEDBACK=True,
+                    USE_UPPER_STELLAR_TURNOVER=False,
+                    USE_EXP_FILTER=False,
+                ),
+            },
+            marks=pytest.mark.filterwarnings(
+                "ignore:^Your model .*uses the EPS conditional mass function:UserWarning"
+            ),
+        ),
+        # CONST-ION-EFF with the default HMF also triggers the EPS advisory.
+        pytest.param(
+            NotImplementedError,
+            "USE_METALLICITY is not yet compatible with SOURCE_MODEL == CONST-ION-EFF",
+            {
+                "matter_options": MatterOptions(
+                    SOURCE_MODEL="CONST-ION-EFF",
+                ),
+                "astro_options": AstroOptions(
+                    USE_METALLICITY=True,
+                    USE_UPPER_STELLAR_TURNOVER=False,
+                    USE_EXP_FILTER=False,
+                ),
+            },
+            marks=pytest.mark.filterwarnings(
+                "ignore:^Your model .*uses the EPS conditional mass function:UserWarning"
+            ),
+        ),
     ]
 
     WARNINGS_CASES: ClassVar = [
         (
-            "You are setting M_TURN > 8 when USE_MINI_HALOS=True.",
+            "You are setting M_TURN_STELLAR_FEEDBACK > 8 when USE_MCGS=True.",
             {
-                "astro_params": AstroParams(M_TURN=10),
+                "matter_options": MatterOptions(
+                    V_CB_MODEL="FLUCTS",
+                    POWER_SPECTRUM="CLASS",
+                ),
+                "astro_params": AstroParams(
+                    M_TURN_STELLAR_FEEDBACK=10,
+                    R_BUBBLE_MAX=50,
+                ),
                 "astro_options": AstroOptions(
-                    USE_MINI_HALOS=True, USE_TS_FLUCT=True, INHOMO_RECO=True
+                    USE_MCGS=True,
+                    USE_TS_FLUCT=True,
+                    RECOMB_MODEL="inhomogeneous",
                 ),
             },
         ),
@@ -476,19 +651,32 @@ class TestInputParameters:
             {"simulation_options": SimulationOptions(BOX_LEN=50, DIM=20)},
         ),
         (
-            r"This is non\-standard \(but allowed\), and usually occurs upon manual update of INHOMO_RECO",
+            r"This is non\-standard \(but allowed\), and usually occurs upon manual update of RECOMB_MODEL or R_BUBBLE_MAX",
             {
                 "astro_params": AstroParams(R_BUBBLE_MAX=10),
                 "simulation_options": SimulationOptions(BOX_LEN=50),
-                "astro_options": AstroOptions(INHOMO_RECO=True),
+                "astro_options": AstroOptions(RECOMB_MODEL="inhomogeneous"),
             },
         ),
         (
-            "USE_MINI_HALOS needs USE_RELATIVE_VELOCITIES",
+            "USE_MCGS needs a non-trivial V_CB_MODEL",
             {
-                "matter_options": MatterOptions(USE_RELATIVE_VELOCITIES=False),
+                "matter_options": MatterOptions(V_CB_MODEL="NONE"),
+                "astro_params": AstroParams(
+                    M_TURN_STELLAR_FEEDBACK=5.0,
+                    R_BUBBLE_MAX=50,
+                ),
                 "astro_options": AstroOptions(
-                    USE_MINI_HALOS=True, INHOMO_RECO=True, USE_TS_FLUCT=True
+                    USE_MCGS=True, RECOMB_MODEL="inhomogeneous", USE_TS_FLUCT=True
+                ),
+            },
+        ),
+        (
+            "USE_MCGS is False but V_CB_MODEL != 'NONE'",
+            {
+                "matter_options": MatterOptions(V_CB_MODEL="FLUCTS"),
+                "astro_options": AstroOptions(
+                    USE_MCGS=False,
                 ),
             },
         ),
@@ -496,13 +684,24 @@ class TestInputParameters:
 
     def setup_class(self):
         """Create a default InputParameters."""
-        self.default = InputParameters(random_seed=1)
+        # In test_evolve, we inspect the content of cosmo_tables after evolving the input structs, which causes CLASS to run multiple times,
+        # when POWER_SPECTRUM is set to "CLASS". To reduce the time of the test, we set K_MAX_FOR_CLASS to a small value.
+        self.simulation_options_default = SimulationOptions.new(K_MAX_FOR_CLASS=0.01)
+        self.default = InputParameters(
+            random_seed=1, simulation_options=self.simulation_options_default
+        )
         self.default_sigma8 = InputParameters(
             random_seed=1, cosmo_params=CosmoParams(SIGMA_8=1.0)
         )
-        self.default_A_s = InputParameters(
-            random_seed=1, cosmo_params=CosmoParams(A_s=3.0e-9)
-        )
+        # Retain EH with A_s to test its documented normalization fallback.
+        with pytest.warns(
+            UserWarning,
+            match=r"^You have chosen to work with POWER_SPECTRUM=EH, but at the same time you work with A_s",
+        ):
+            self.default_A_s = InputParameters(
+                random_seed=1,
+                cosmo_params=CosmoParams(A_s=3.0e-9),
+            )
 
     @pytest.mark.parametrize(("exc", "msg", "kw"), EXCEPTION_CASES)
     def test_validation_exceptions(self, exc, msg, kw):
@@ -519,7 +718,9 @@ class TestInputParameters:
     def test_default(self):
         """Test the default object is, well, default."""
         assert self.default.cosmo_params == CosmoParams.new()
-        assert self.default.simulation_options == SimulationOptions.new()
+        assert self.default.simulation_options == SimulationOptions.new(
+            K_MAX_FOR_CLASS=0.01
+        )
         assert self.default.matter_options == MatterOptions.new()
         assert self.default.astro_params == AstroParams.new()
         assert self.default.astro_options == AstroOptions.new()
@@ -532,9 +733,7 @@ class TestInputParameters:
         assert self.default.cosmo_tables.ps_norm == self.default.cosmo_params.SIGMA_8
         assert self.default.cosmo_tables.USE_SIGMA_8
 
-        altered_struct_CLASS = self.default.evolve_input_structs(
-            POWER_SPECTRUM="CLASS", K_MAX_FOR_CLASS=1.0
-        )
+        altered_struct_CLASS = self.default.evolve_input_structs(POWER_SPECTRUM="CLASS")
         altered_struct2 = self.default.evolve_input_structs(OMm=0.5)
         altered_struct3 = altered_struct2.evolve_input_structs(POWER_SPECTRUM="EH")
 
@@ -551,7 +750,11 @@ class TestInputParameters:
         altered_struct = self.default.evolve_input_structs(SIGMA_8=1.0)
         assert altered_struct.cosmo_params.SIGMA_8 == 1.0
 
-        altered_struct = self.default.evolve_input_structs(A_s=3.0e-9)
+        with pytest.warns(
+            UserWarning,
+            match=r"^You have chosen to work with POWER_SPECTRUM=EH, but at the same time you work with A_s",
+        ):
+            altered_struct = self.default.evolve_input_structs(A_s=3.0e-9)
         assert altered_struct.cosmo_params.A_s == 3.0e-9
         # Even though we work with A_s, transfer function is EH, so we still use sigma8 at the backend
         assert (
@@ -567,7 +770,11 @@ class TestInputParameters:
         )
         assert altered_struct.cosmo_tables.USE_SIGMA_8
 
-        altered_struct = self.default_A_s.evolve_input_structs(A_s=3.0e-9)
+        with pytest.warns(
+            UserWarning,
+            match=r"^You have chosen to work with POWER_SPECTRUM=EH, but at the same time you work with A_s",
+        ):
+            altered_struct = self.default_A_s.evolve_input_structs(A_s=3.0e-9)
         assert altered_struct.cosmo_params.A_s == 3.0e-9
         # Even though we work with A_s, transfer function is EH, so we still use sigma8 at the backend
         assert (
@@ -602,9 +809,14 @@ class TestInputParameters:
             self.default_A_s.evolve_input_structs(SIGMA_8=1.0)
 
         # Check that we can change normalization parameter if we set the other parameter to None
-        altered_struct = self.default_sigma8.evolve_input_structs(
-            A_s=3.0e-9, SIGMA_8=None
-        )
+        with pytest.warns(
+            UserWarning,
+            match=r"^You have chosen to work with POWER_SPECTRUM=EH, but at the same time you work with A_s",
+        ):
+            altered_struct = self.default_sigma8.evolve_input_structs(
+                A_s=3.0e-9,
+                SIGMA_8=None,
+            )
         assert altered_struct.cosmo_params.A_s == 3.0e-9
         # Even though we work with A_s, transfer function is EH, so we still use sigma8 at the backend
         assert (
@@ -618,13 +830,31 @@ class TestInputParameters:
         )
         assert altered_struct.cosmo_tables.USE_SIGMA_8
 
-    @pytest.mark.parametrize("template", _ALL_ALIASES)
+    # Qin20 and the EPS-based templates trigger advisories (to be removed with #778).
+    @pytest.mark.parametrize(
+        "template",
+        [
+            pytest.param(
+                t,
+                marks=pytest.mark.filterwarnings(
+                    "ignore:^USE_MCGS needs a non-trivial V_CB_MODEL:UserWarning"
+                ),
+            )
+            if t == "Qin20"
+            else pytest.param(
+                t,
+                marks=pytest.mark.filterwarnings(
+                    "ignore:^Your model .*uses the EPS conditional mass function:UserWarning"
+                ),
+            )
+            if t in ("const-zeta", "Munoz21", "EOS21")
+            else t
+            for t in _ALL_ALIASES
+        ],
+    )
     def test_from_template(self, template):
         """Test that creation from a template works for all templates."""
-        # Some templates require running CLASS. We set K_MAX_FOR_CLASS to be small so the test won't take too long
-        inputs = InputParameters.from_template(
-            template, random_seed=1, K_MAX_FOR_CLASS=1.0
-        )
+        inputs = InputParameters.from_template(template, random_seed=1)
         assert isinstance(inputs, InputParameters)
 
     def test_bad_input(self):
@@ -648,8 +878,28 @@ class TestInputParameters:
             UserWarning,
             match="The maximum halo mass",
         ):
-            # The cell size is ~1e11 Msun
-            self.default.evolve_input_structs(
-                SOURCE_MODEL="L-INTEGRAL",
-                USE_UPPER_STELLAR_TURNOVER=False,
-            )
+            # The box size is too small to have very large halos
+            self.default.evolve_input_structs(BOX_LEN=50.0)
+
+    def test_linear_node_redshifts(self):
+        """Test that with_linear_redshifts works as expected."""
+        with pytest.raises(ValueError, match=r"Either `nz` or `step` must be provided"):
+            InputParameters(random_seed=1).with_linear_redshifts()
+
+    @pytest.mark.parametrize(
+        ("node_redshifts", "msg"),
+        [
+            ((), "you passed no node_redshifts"),
+            (
+                (20.0, 10.0),
+                "your maximum passed node_redshifts 20.0 must be above Z_HEAT_MAX",
+            ),
+        ],
+    )
+    def test_node_redshifts_must_reach_z_heat_max(self, node_redshifts, msg):
+        """Spin temperature runs need node redshifts up to Z_HEAT_MAX, even if none are given."""
+        inputs = InputParameters.from_template(
+            "simple", random_seed=1, node_redshifts=node_redshifts
+        )
+        with pytest.raises(ValueError, match=f"{msg}"):
+            inputs.evolve_input_structs(USE_TS_FLUCT=True)

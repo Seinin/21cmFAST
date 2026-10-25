@@ -3,7 +3,7 @@
     are visible to the python wrapper */
 
 /* OutputStruct COMPUTE FUNCTIONS */
-int ComputeInitialConditions(unsigned long long random_seed, InitialConditions *boxes);
+int ComputeInitialConditions(unsigned long long int random_seed, InitialConditions *boxes);
 
 int ComputePerturbedField(float redshift, InitialConditions *boxes,
                           PerturbedField *perturbed_field);
@@ -16,23 +16,29 @@ int ComputePerturbedHaloCatalog(float redshift, InitialConditions *boxes, TsBox 
                                 IonizedBox *prev_ion, HaloCatalog *halos,
                                 PerturbedHaloCatalog *halos_perturbed);
 
-int ComputeTsBox(float redshift, float prev_redshift, float perturbed_field_redshift, short cleanup,
-                 PerturbedField *perturbed_field, XraySourceBox *source_box,
-                 TsBox *previous_spin_temp, InitialConditions *ini_boxes, TsBox *this_spin_temp);
+int ComputeTsBox(float redshift, float prev_redshift, PerturbedField *perturbed_field,
+                 RadiationFields *radiation_fields, TsBox *previous_spin_temp,
+                 InitialConditions *ini_boxes, TsBox *this_spin_temp);
 
 int ComputeIonizedBox(float redshift, float prev_redshift, PerturbedField *perturbed_field,
                       PerturbedField *previous_perturbed_field, IonizedBox *previous_ionize_box,
-                      TsBox *spin_temp, HaloBox *halos, InitialConditions *ini_boxes,
-                      IonizedBox *box);
+                      TsBox *spin_temp, EmissivityFields *emissivity_fields,
+                      InitialConditions *ini_boxes, IonizedBox *box);
 
 int ComputeBrightnessTemp(float redshift, TsBox *spin_temp, IonizedBox *ionized_box,
                           PerturbedField *perturb_field, BrightnessTemp *box);
 
-int ComputeHaloBox(double redshift, InitialConditions *ini_boxes, HaloCatalog *halos,
-                   TsBox *previous_spin_temp, IonizedBox *previous_ionize_box, HaloBox *grids);
+int ComputeEmissivityFields(double redshift, InitialConditions *ini_boxes,
+                            PerturbedField *perturbed_field, HaloCatalog *halos,
+                            TsBox *previous_spin_temp, IonizedBox *previous_ionize_box,
+                            EmissivityFields *emissivity_fields);
 
-int UpdateXraySourceBox(HaloBox *halobox, double R_inner, double R_outer, int R_ct,
-                        XraySourceBox *source_box);
+int SetupRadiationFields(float redshift, TsBox *previous_spin_temp,
+                         RadiationFieldsSetup *rad_setup);
+
+int UpdateRadiationFields(float redshift, EmissivityFields *emissivity_fields, int R_ct,
+                          double R_star, PerturbedField *perturbed_field, TsBox *previous_spin_temp,
+                          RadiationFieldsSetup *rad_setup, RadiationFields *radiation_fields);
 /*--------------------------*/
 
 /* PHOTON CONSERVATION MODEL FUNCTIONS */
@@ -58,25 +64,37 @@ void set_alphacons_params(double norm, double slope);
 /* ------------------------------- */
 
 /* Non-OutputStruct data products */
-int ComputeLF(int nbins, int component, int NUM_OF_REDSHIFT_FOR_LF, float *z_LF, float *M_TURNs,
-              double *M_uv_z, double *M_h_z, double *log10phi);
+int ComputeLF(int nbins, int component, int NUM_OF_REDSHIFT_FOR_LF, double *z_LF,
+              double *M_TURNs_ACG, double *M_TURNs_MCG, double *M_uv_z, double *M_h_z,
+              double *log10phi);
 
 float ComputeTau(int NPoints, float *redshifts, float *global_xHI, float z_re_HeII);
 /*-----------------------------*/
 
 /* Initialisation functions needed in the wrapper*/
-double init_ps();
+void init_ps();
 int init_heat();
+void init_MHR();
 int CreateFFTWWisdoms();
+void clean_fftw();
+int test_dft_cube(int dim, int n_threads, int n_repeat);
 void Broadcast_struct_global_noastro(SimulationOptions *simulation_options,
                                      MatterOptions *matter_options, CosmoParams *cosmo_params);
 void Broadcast_struct_global_all(SimulationOptions *simulation_options,
                                  MatterOptions *matter_options, CosmoParams *cosmo_params,
                                  AstroParams *astro_params, AstroOptions *astro_options,
                                  CosmoTables *cosmo_tables);
-void Free_cosmo_tables_global();
-void initialiseSigmaMInterpTable(float M_Min, float M_Max);
+void initialize_sigma_tables(float M_Min, float M_Max);
 void initialise_GL(double lnM_Min, double lnM_Max);
+/*---------------------------*/
+
+/* Free memory routines*/
+void destruct_heat();
+void free_sigma_tables();
+void free_ps();
+void free_MHR();
+void Free_cosmo_tables_global();
+
 /*---------------------------*/
 
 /* Intergration routines */
@@ -87,19 +105,23 @@ void get_halo_chmf_interval(double redshift, double z_prev, int n_conditions, do
                             int n_masslim, double *lnM_lo, double *lnM_hi, double *out_n);
 void get_halomass_at_probability(double redshift, double z_prev, int n_conditions,
                                  double *cond_values, double *probabilities, double *out_mass);
-void get_global_SFRD_z(int n_redshift, double *redshifts, double *log10_turnovers_mcg,
-                       double *out_sfrd, double *out_sfrd_mini);
-void get_global_Nion_z(int n_redshift, double *redshifts, double *log10_turnovers_mcg,
-                       double *out_nion, double *out_nion_mini);
-void get_conditional_FgtrM(double redshift, double R, int n_densities, double *densities,
-                           double *out_fcoll, double *out_dfcoll);
-void get_conditional_SFRD(double redshift, double R, int n_densities, double *densities,
-                          double *log10_mturns, double *out_sfrd, double *out_sfrd_mini);
-void get_conditional_Nion(double redshift, double R, int n_densities, double *densities,
-                          double *log10_mturns_acg, double *log10_mturns_mcg, double *out_nion,
-                          double *out_nion_mini);
-void get_conditional_Xray(double redshift, double R, int n_densities, double *densities,
-                          double *log10_mturns, double *out_xray);
+void get_unconditional_sfrd(int n_redshift, double *redshifts, double *log10_turnovers_acg,
+                            double *log10_turnovers_mcg, double *out_sfrd_acg,
+                            double *out_sfrd_mcg);
+void get_unconditional_nion(int n_redshift, double *redshifts, double *log10_turnovers_acg,
+                            double *log10_turnovers_mcg, double *out_nion_acg,
+                            double *out_nion_mcg);
+void get_conditional_fcoll_eps(double redshift, double R, int n_densities, double *densities,
+                               double *out_fcoll, double *out_dfcoll);
+void get_conditional_sfrd(double redshift, double R, int n_densities, double *densities,
+                          double log10_mturn_acg, double log10_mturn_mcg, double *out_sfrd_acg,
+                          double *out_sfrd_mcg);
+void get_conditional_nion(double redshift, double R, int n_densities, double *densities,
+                          double log10_mturn_acg, double log10_mturn_mcg, double *out_nion_acg,
+                          double *out_nion_mcg);
+void get_conditional_xray_emissivity(double redshift, double R, int n_densities, double *densities,
+                                     double log10_mturn_acg, double log10_mturn_mcg,
+                                     double *out_xray);
 /*--------------------------------*/
 
 /* Error framework testing */
@@ -118,7 +140,17 @@ int single_test_sample(unsigned long long int seed, int n_condition, float *cond
 int test_halo_props(double redshift, float *vcb_grid, float *J21_LW_grid, float *z_re_grid,
                     float *Gamma12_ion_grid, int n_halos, float *halo_masses, float *halo_coords,
                     float *star_rng, float *sfr_rnd, float *xray_rng, float *halo_props_out);
-int test_filter(float *input_box, double R, double R_param, int filter_flag, double *result);
+int test_filter(float *input_box, double R, double R_param, double R_star, int filter_flag,
+                double *result);
+
+// test functions for multiple scattering
+double compute_mu_for_multiple_scattering(double x_em);
+double compute_eta_for_multiple_scattering(double x_em);
+double hyper_2F3(double kR, double alpha, double beta);
+double test_alpha_for_multiple_scattering(double x_em);
+double test_beta_for_multiple_scattering(double x_em);
+double test_alpha_for_multiple_scattering_straight_line_limit(void);
+double test_beta_for_multiple_scattering_straight_line_limit(void);
 
 /* Functions required to access cosmology & mass functions directly */
 double dicke(double z);
@@ -128,15 +160,19 @@ double power_in_k(double k);
 double power_in_vcb(double k);
 double get_delta_crit(int HMF, double sigma, double growthf);
 double atomic_cooling_threshold(float z);
+double molecular_cooling_threshold_with_feedbacks(float z, float J_21_LW, float vcb);
+double reionization_feedback(float z, float Gamma_halo_HII, float z_IN);
 double unconditional_hmf(double growthf, double lnM, double z, int HMF);
 double conditional_hmf(double growthf, double lnM, double delta, double sigma, int HMF);
 double expected_nhalo(double redshift);
+void compute_mturns(double z, float J_21_LW, float vcb, float Gamma12, float z_reion,
+                    float *M_turn_acg, float *M_turn_mcg);
 /*-----------------------*/
 
 /* Sigma interpolation table access (avoids re-init with M_MIN_INTEGRAL) */
-double EvaluateSigma(double lnM);
-double EvaluateSigmaConditional(double lnM);
-double EvaluatedSigmasqdm(double lnM);
+double evaluate_sigma(double lnM);
+double evaluate_sigma_conditional(double lnM);
+double evaluate_dsigma_square_dm(double lnM);
 /*-----------------------*/
 
 /* FDM physics functions */

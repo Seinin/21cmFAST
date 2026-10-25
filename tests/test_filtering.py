@@ -1,13 +1,15 @@
 """Test filtering of the density field."""
 
 import matplotlib as mpl
+import mpmath
 import numpy as np
 import pytest
 from matplotlib.colors import Normalize
 from py21cmfast.c_21cmfast import ffi, lib
 from scipy.stats import binned_statistic as binstat
 
-from py21cmfast.wrapper.cfuncs import broadcast_input_struct
+from py21cmfast import InputParameters
+from py21cmfast.drivers._global_initialization import init_c_state
 
 from . import produce_integration_test_data as prd
 from .test_c_interpolation_tables import print_failure_stats
@@ -19,6 +21,28 @@ R_PARAM_LIST = [
     10,
     20,
 ]  # default test HII_DIM = 50, we want max R < BOX_LEN*HII_DIM/3
+
+
+@init_c_state(broadcast_inputs=True)
+def call_test_filter(
+    inputs: InputParameters,
+    input_box: np.ndarray,
+    R,
+    R_param,
+    R_star,
+    filter_flag,
+):
+    output_box = np.zeros((inputs.simulation_options.HII_DIM,) * 3, dtype="f8")
+
+    lib.test_filter(
+        ffi.cast("float *", input_box.ctypes.data),
+        R,
+        R_param,
+        R_star,
+        filter_flag,
+        ffi.cast("double *", output_box.ctypes.data),
+    )
+    return output_box
 
 
 # NOTE: These don't directly test against the expected FFT of these filters applied
@@ -53,8 +77,8 @@ def get_expected_output_centre(r_in, R_filter, R_param, filter_flag):
         return (R_ratio < 1) * np.exp(-r_in / R_param) / exp_vol
     elif filter_flag == 4:
         # output is spherical shell
-        exp_vol = 4 / 3 * np.pi * (R_filter**3 - R_param**3)
-        return (R_ratio < 1) * (R_param <= r_in) / exp_vol
+        exp_vol = 4 / 3 * np.pi * (R_param**3 - R_filter**3)
+        return (R_ratio > 1) * (R_param >= r_in) / exp_vol
 
 
 # return binned quantities
@@ -95,22 +119,21 @@ def test_filters(filter_flag, R, plt):
     # testing a single pixel source
     input_box_centre = np.zeros((up.HII_DIM,) * 3, dtype="f4")
     input_box_centre[up.HII_DIM // 2, up.HII_DIM // 2, up.HII_DIM // 2] = 1.0
-    output_box_centre = np.zeros((up.HII_DIM,) * 3, dtype="f8")
     # use MFP=20 for the exp filter, use a 4 cell shell for the annular filter
     if filter_flag == 3:
         R_param = 20
     elif filter_flag == 4:
-        R_param = max(R - 4 * (up.BOX_LEN / up.HII_DIM), 0)
+        R_param = R + 4 * (up.BOX_LEN / up.HII_DIM)
     else:
         R_param = 0
 
-    broadcast_input_struct(inputs)
-    lib.test_filter(
-        ffi.cast("float *", input_box_centre.ctypes.data),
-        R,
-        R_param,
-        filter_flag,
-        ffi.cast("double *", output_box_centre.ctypes.data),
+    output_box_centre = call_test_filter(
+        inputs=inputs,
+        input_box=input_box_centre,
+        R=R,
+        R_param=R_param,
+        R_star=0,
+        filter_flag=filter_flag,
     )
 
     # expected outputs given in cell units
@@ -298,3 +321,123 @@ def filter_plot(
         axs[idx, 3].grid()
         axs[idx, 3].set_xlabel("expected cell value")
         axs[idx, 3].set_ylabel("filtered cell value")
+
+
+@pytest.mark.parametrize("R_inner", R_PARAM_LIST)
+@pytest.mark.parametrize("n", [2, 4, 6, 8])
+@pytest.mark.parametrize("R_star", [0, 1e-3, 5, 10, 20])
+def test_MS_filter(R_inner, n, R_star):
+    """Test the multiple scattering filter."""
+    opts = prd.get_all_options_struct(redshift=10.0)
+    inputs = opts["inputs"]
+    up = inputs.simulation_options
+
+    # testing a random input box
+    rng = np.random.default_rng(12345)
+    input_box = rng.random((up.HII_DIM,) * 3)
+    output_box_SL = np.zeros((up.HII_DIM,) * 3, dtype="f8")
+    output_box_MS = np.zeros((up.HII_DIM,) * 3, dtype="f8")
+
+    R_outer = n * R_inner
+
+    output_box_SL = call_test_filter(
+        inputs=inputs,
+        input_box=input_box,
+        R=R_inner,
+        R_param=R_outer,
+        R_star=R_star,
+        filter_flag=4,
+    )
+
+    output_box_MS = call_test_filter(
+        inputs=inputs,
+        input_box=input_box,
+        R=R_inner,
+        R_param=R_outer,
+        R_star=R_star,
+        filter_flag=5,
+    )
+
+    if R_star < 1:
+        # Test that MS filter returns the same output as the SL filter in the SL limit (R_star -> 0).
+        np.testing.assert_allclose(output_box_SL, output_box_MS, atol=1e-4)
+    else:
+        # Test that the SL and MS filters yield different outputs if R_star is not too small
+        assert not np.allclose(output_box_SL, output_box_MS, atol=1e-4)
+
+
+@pytest.mark.parametrize("x_em", [0.1, 0.5, 1.0, 5.0, 10.0, 50.0, 100.0, 500.0])
+def test_hyper_2F3(x_em):
+    """
+    Test the implementation of the hypergeometric function in the C code.
+
+    This test is more comprehensive than really needed, because x_em = R / R_star, so
+    R is actually determined from x_em and R_star (which is basically a function of only redshift).
+    Yet, we check the implementation of the hypergeometric function for a wide range of kR values.
+    """
+    mu = lib.compute_mu_for_multiple_scattering(x_em)
+    eta = lib.compute_eta_for_multiple_scattering(x_em)
+
+    # Eq. (28) in arxiv: 2601.14360 (mu = alpha/(alpha+beta), eta = alpha/(alpha+beta^2))
+    alpha = (1.0 / eta - 1.0) / pow(1.0 / mu - 1.0, 2)
+    beta = (1.0 / eta - 1.0) / (1.0 / mu - 1.0)
+
+    kR_array = np.logspace(-1, 3, 100)
+    hyper_python = np.array(
+        [
+            float(
+                mpmath.hyper(
+                    [(2.0 + alpha) / 2.0, (3.0 + alpha) / 2.0],
+                    [5.0 / 2.0, (2.0 + alpha + beta) / 2.0, (3.0 + alpha + beta) / 2.0],
+                    -0.25 * kR**2,
+                )
+            )
+            for kR in kR_array
+        ]
+    )
+    hyper_C = np.array([lib.hyper_2F3(kR, alpha, beta) for kR in kR_array])
+    np.testing.assert_allclose(hyper_python, hyper_C, rtol=0.0, atol=2e-3)
+
+
+def test_hyper_2F3_for_zero_x_em():
+    """
+    Test the implementation of the hypergeometric function in the C code for x_em = 0.
+
+    Since x_em = R / R_star, this corresponds to the limit of R -> 0, which is a special case for the hypergeometric function.
+    In this limit, the hypergeometric function should return 1.0.
+
+    NOTE: x_em = 0 corresponds to R_inner = 0, which happens at the innermost shell ("at the cell level").
+    However, in practice, the code doesn't filter the emissivity box at the cell level, so the computed
+    hypergeometic function in the C code is never actually computed for x_em = 0. Still, it is good to test this anyways.
+    """
+    # For x_em = 0, we have mu = eta = 0, but since eta goes to 0 faster than mu,
+    # we have alpha -> inf and beta -> inf (but still with beta >> alpha, which corresponds
+    # to the diffusion limit).
+    alpha = np.inf
+    beta = np.inf
+
+    kR = 0.0
+    hyper_C = lib.hyper_2F3(kR, alpha, beta)
+    assert hyper_C == 1.0, "The hypergeometric function should return 1 for x_em = 0."
+
+
+def test_alpha_and_beta_for_multiple_scattering():
+    """
+    Test the implementation of the alpha and beta parameters for multiple scattering in the C code.
+
+    We test the behavior of alpha and beta for x_em = 0 and x_em = inf, which are special cases.
+    """
+    big_number = 1e300
+
+    assert lib.test_alpha_for_multiple_scattering(0.0) > big_number, (
+        "alpha should be infinite for x_em = 0."
+    )
+    assert lib.test_beta_for_multiple_scattering(0.0) > big_number, (
+        "beta should be infinite for x_em = 0."
+    )
+    assert lib.test_alpha_for_multiple_scattering_straight_line_limit() > big_number, (
+        "alpha should be infinite for x_em = inf."
+    )
+    assert lib.test_beta_for_multiple_scattering_straight_line_limit() == 0.0, (
+        "beta should be zero for x_em = inf."
+    )

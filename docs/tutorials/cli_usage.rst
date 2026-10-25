@@ -88,6 +88,57 @@ descriptions, you can run::
 
 Note that if you *don't* specify a ``--template`` then you will just get all defaults.
 
+Specifying Node Redshifts in a Template
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``template create`` command can also embed ``node_redshifts`` directly into the
+template file, making it fully self-contained (including the redshift grid). This is
+particularly useful when you want to share or re-use a template without having to
+remember which redshift grid was used.
+
+To embed node redshifts, supply one or more of the following options:
+
+* ``--nodez.min``: minimum redshift of the grid (default: 5.5).
+* ``--nodez.max``: maximum redshift of the grid (default: ``Z_HEAT_MAX`` from the model,
+  typically 35.0).
+* ``--nodez.step``: step parameter. For ``logspace`` this is the multiplicative step factor
+  between consecutive ``(1 + z)`` values (default: ``ZPRIME_STEP_FACTOR`` from the
+  model, typically 1.02). For ``linear`` this is the additive step size.
+* ``--nodez.n``: number of redshifts in the grid. When given, it overrides ``--nodez.step``.
+* ``--nodez.spacing``: the spacing function used to generate the grid, either
+  ``logspace`` (default, calls
+  :meth:`~py21cmfast.wrapper.inputs.InputParameters.with_logspaced_redshifts`) or
+  ``linear`` (calls
+  :meth:`~py21cmfast.wrapper.inputs.InputParameters.with_linear_redshifts`).
+
+In addition, a random seed can be embedded directly in the template with
+``--random-seed`` (aliased to ``--seed``). This produces a fully self-contained
+template that, together with an input parameter TOML, provides everything needed to
+reproduce a simulation::
+
+    $ 21cmfast template create --template simple --out my-simple.toml --seed 42
+
+For example, to produce a template with a logarithmically-spaced redshift grid from
+z=5 to z=35 with a step factor of 1.01::
+
+    $ 21cmfast template create --template simple --out my-simple.toml \
+        --nodez.min 5.0 --nodez.max 35.0 --nodez.step 1.01
+
+Or to request exactly 30 log-spaced nodes between z=5 and z=30::
+
+    $ 21cmfast template create --template simple --out my-simple.toml \
+        --nodez.min 5.0 --nodez.max 30.0 --nodez.n 30
+
+To use a linearly-spaced grid instead::
+
+    $ 21cmfast template create --template simple --out my-simple.toml \
+        --nodez.min 5.0 --nodez.max 35.0 --nodez.step 1.5 --nodez.spacing linear
+
+Or with a fixed number of linearly-spaced nodes::
+
+    $ 21cmfast template create --template simple --out my-simple.toml \
+        --nodez.min 5.0 --nodez.max 35.0 --nodez.n 30 --nodez.spacing linear
+
 Specifying Parameters for Simulations
 -------------------------------------
 
@@ -161,14 +212,14 @@ Managing Simulation Outputs and Cache
 -------------------------------------
 
 There are two kinds of outputs that ``21cmfast run`` can create. The "primary" outputs
-are the ``Coeval`` boxes and ``LightCone`` files, which are the end-products of the
-simulations. These are saved according to the ``--out`` parameter, but they behave a little
-differently depending on the simualation:
+are the ``Coeval`` boxes, ``LightCone`` files and ``GlobalEvolution`` files,
+which are the end-products of the simulations. These are saved according to the ``--out``
+parameter, but they behave a little differently depending on the simualation:
 
 1. For ``21cmfast run coeval`` the ``--out <direc>`` parameter specifies a *directory*,
    and the coeval boxes are written to ``out/coeval_z<redshift>.h5``.
-2. For ``21cmfast run lightcone`` the ``--out <path.h5>`` parameter specifies an output
-   *file*, and there is only lightcone file created.
+2. For ``21cmfast run lightcone`` and ``21cmfast run global`` the ``--out <path.h5>``
+3. parameter specifies an output *file*, and there is only lightcone file created.
 
 The other kind of output is the cache. The way that ``21cmFAST`` works is that it
 simulates several kinds of physical fields that build on each other. Each step of this
@@ -224,7 +275,7 @@ that are required for more than just the next step.
 Defining Redshifts and Evolution
 --------------------------------
 
-When running either `run coeval` or `run lightcone`, you will need to specify the
+When running either `run coeval`, `run global` or `run lightcone`, you will need to specify the
 redshifts of interest. This can be a little more subtle than you might expect, so here
 we describe the ways you can do this, and the difference between the output redshifts
 and the internal redshifts used for evaluating cosmic evolution.
@@ -259,35 +310,7 @@ slice does not need to match the ``node_redshifts`` (again, the ``node_redshifts
 define how the simulation is evolved, while these slice redshifts are simply
 interpolated from that grid).
 
-Specifying the ``node_redshifts``
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-For ``coeval`` and ``lightcone`` runs the ``node_redshifts`` can be configured by the
-following options:
-
-1. ``--min-evolved-redshift`` (aliased to ``--zmin-evolution`` and ``--zmin``)
-2. ``--zprime-step-factor``
-3. ``--z-heat-max``
-
-The resulting grid will be regular in ``log(1 + z)``, starting from exactly
-``--min-evolved-redshift``, increasing by a geometric factor of ``--zprime-step-factor``
-and ending *above* ``--z-heat-max``.
-
-You do not need to specify any of these options for ``ics`` (though you *can* specify
-both ``--zprime-step-factor`` and ``--z-heat-max``, they will not affect the hash
-under which the output is stored).
-
-For ``coeval`` and ``lightcone`` runs, all of the options have defaults. The default
-of ``--min-evolved-redshift`` is 5.5, which covers all reasonable physical scenarios
-where ``21cmFAST`` is well-specified.
-The defaults of ``--zprime-step-factor`` and ``--z-heat-max`` depend on the template
-that is being used, but are usually 1.02 and 35.0 respectively.
-
-.. note:: ``21cmFAST`` in general does not enforce that the ``node_redshifts`` are
-          geometrically-spaced, and if you use the library, you can specify any
-          node redshifts that you like, so long as the maximum is greater than
-          ``Z_HEAT_MAX``. However, a geometric redshift grid is close to optimal
-          for standard cases, and so we currently enforce this from the CLI.
+As for the ``global`` evolution, we simply save the mean at each node redshift.
 
 Output Redshifts for Coeval Simulations
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -332,6 +355,65 @@ for example::
     ``node_redshifts``.
 
 
+Making Plots
+------------
+
+A simulation that writes everything into a (rather hidden) cache directory can feel a
+bit like it did nothing at all. To get a quick look at a simulation you just made
+(whether a lightcone, coeval or global signal), use::
+
+    $ 21cmfast plot lightcone.h5
+
+This writes a simple summary plot (here, ``lightcone_summary.png``) next to the data
+file, and produces a plot appropriate to the kind of file you give it.
+
+A **lightcone** file gives a slice through the lightcone, with the global signal and
+ionization/temperature histories lined up beneath it on the same line-of-sight axis:
+
+.. image:: ../images/summary_plots/lightcone.png
+    :width: 100%
+    :alt: Summary plot of a lightcone.
+
+A **coeval** file gives slices through the box for the brightness temperature, neutral
+fraction, density and (if computed) spin temperature:
+
+.. image:: ../images/summary_plots/coeval.png
+    :width: 100%
+    :alt: Summary plot of a coeval box.
+
+A **global evolution** file gives the global signal (with a frequency axis), the
+ionization history and the temperature history:
+
+.. image:: ../images/summary_plots/global_evolution.png
+    :width: 80%
+    :alt: Summary plot of a global evolution run.
+
+Use ``--out`` to write the plot somewhere else, and ``--show`` to pop it up in an
+interactive window.
+
+You can also get the plot directly as part of the run. ``--plot`` writes it next to
+the simulation output, and ``--show`` opens it in an interactive window::
+
+    $ 21cmfast run lightcone --param-file custom.toml --redshift-range 6 12 --plot
+    $ 21cmfast run coeval --param-file custom.toml -z 8 --show
+    $ 21cmfast run global --param-file custom.toml --plot --show
+
+If you don't say either way, the plot is shown whenever that's sensible: when you're
+sitting at a terminal and matplotlib has a GUI backend to draw into. It is *not* shown
+in a batch job, over a pipe, or under a headless backend -- ``plt.show()`` blocks until
+you close the window, so doing it there would hang the run (holding the whole
+simulation in memory) until something killed it. Pass ``--show`` to insist, or
+``--no-show`` to suppress it.
+
+.. note:: ``--plot`` and ``--show`` are independent: ``--plot`` controls whether the
+    PNG is written, ``--show`` whether a window opens. The path of a saved plot is
+    printed as a ``file://`` link, which most terminals let you click.
+
+These plots are deliberately simple -- they're meant as a sanity check that the
+simulation ran and looks sensible, not as publication-quality figures. For that, use
+the functions in :mod:`py21cmfast.plotting` directly.
+
+
 Common Options when Running Simulations
 ---------------------------------------
 
@@ -348,6 +430,11 @@ already discussed above (all are optional, with defaults):
 * ``--verbosity``: set how much info is printed to screen by the simulator. The options
   here are the standard logging levels (INFO, DEBUG, WARNING, etc).
 * ``--progress/--no-progress``: turn the progress bar on and off.
+* ``--plot``: write a simple summary plot of the output alongside the data file
+  (not available for ``run ics``). See `Making Plots`_.
+* ``--show``/``--no-show``: force the summary plot to be opened in a window, or
+  force it not to be. Left unset, it is shown only when you're at a terminal with a
+  GUI matplotlib backend. See `Making Plots`_.
 
 Cookbook
 --------
@@ -372,7 +459,7 @@ TOML for clarity. To build this, you can first create your minimal TOML::
 
 Then, create a full TOML *from this minimal TOML*::
 
-    $ 21cmfast template create --param-file custom-minimal.toml --out custom-full.toml
+    $ 21cmfast template create --param-file custom-minimal.toml --out custom-full.toml --seed 42 --nodez.min 5.0
 
 You can then go on to run your simulation from the full file::
 
@@ -421,7 +508,7 @@ on::
 Let's say you chose to use the "latest" model, then you would go ahead and create your
 custom parameter configuration based on this template::
 
-    $ 21cmfast template create --template latest gpc --out big-latest.toml
+    $ 21cmfast template create --template latest gpc --seed 42 --out big-latest.toml
 
 Now there is a file ``big-latest.toml`` in your current directory. You can use this file
 to run off your simulation::
@@ -444,16 +531,16 @@ common situation.
 
 We first make a directory to hold all of our cache, and our outputs::
 
-    $ mkdir - cache/configs
+    $ mkdir -p cache/configs
     $ mkdir lightcones
 
 Then setup a "base" configuration::
 
-    $ 21cmfast template create --template latest gpc --out cache/configs/base.toml
+    $ 21cmfast template create --template latest gpc --seed 77577 --out cache/configs/base.toml
 
 Now, before running off the other simulations, run off some initial conditions::
 
-    $ 21cmfast run ics --param-file cache/configs/base.toml --seed 77577 --cachedir cache
+    $ 21cmfast run ics --param-file cache/configs/base.toml --cachedir cache
 
 We'll then have a folder ``cache/<ugly_hash>/77577`` in which will be an
 ``InitialConditions.h5`` file. Now we can start running our lightcones. In a real
@@ -463,7 +550,7 @@ parallelize over the different parameters, but here we just show the basics::
     $ for zeta in 30.0 29.0 31.0 35.0          # iterate over all parameters
       do
         21cmfast run lightcone --param-file cache/config/base.toml \
-          --seed 77577 --cachedir cache \      # need these to specify the same ICs
+          --cachedir cache \                   # need this to specify the same ICs
           --redshift-range 5.8 25 \            # specify redshift range
           --hii-eff-factor $zeta \             # override the astrophysical parameter
           --out lightcones/lc_zeta${zeta}.h5 \ # unique name of ligthcone output

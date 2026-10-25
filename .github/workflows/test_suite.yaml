@@ -27,16 +27,16 @@ jobs:
           # include only unique combinations to test all the "corners" of the matrix
           # without testing every single combination (which would be too much).
           - os: ubuntu-latest
-            python-version: "3.11"
+            python-version: "3.12"
             compiler: gcc
           - os: ubuntu-latest
-            python-version: "3.12"
+            python-version: "3.13"
             compiler: clang
           - os: macos-latest
-            python-version: "3.13"
+            python-version: "3.14"
             compiler: gcc
           - os: macos-latest
-            python-version: "3.11"
+            python-version: "3.12"
             compiler: clang
 
     defaults:
@@ -82,7 +82,7 @@ jobs:
 
       - name: Run Unit Tests
         run: |
-          python -m pytest -n 2 -l ${{ env.extra_pytest_args }} \
+          python -m pytest -W error -n 2 -l ${{ env.extra_pytest_args }} \
           --ignore tests/test_integration_features.py \
           --cov=py21cmfast --cov-config=.coveragerc \
           -vv --cov-report xml:./coverage.xml --durations=25
@@ -90,7 +90,7 @@ jobs:
 
       - name: Run Integration Tests
         run: |
-          python -m pytest -n 2 -l ${{ env.extra_pytest_args }} \
+          python -m pytest -W error -n 2 -l ${{ env.extra_pytest_args }} \
             tests/test_integration_features.py \
             --cov=py21cmfast --cov-config=.coveragerc \
             -vv  --cov-append --cov-report xml:./coverage.xml \
@@ -105,7 +105,7 @@ jobs:
           path: |
             testplots/*.pdf
 
-      - uses: codecov/codecov-action@v6
+      - uses: codecov/codecov-action@v7
         if: matrix.os == 'ubuntu-latest' && success() && !contains(github.event.pull_request.labels.*.name, 'auto-pr')
         with:
           fail_ci_if_error: true

@@ -1,8 +1,8 @@
 """Low-level python wrappers of C functions."""
 
 import logging
-from collections.abc import Callable, Sequence
-from functools import cache
+import warnings
+from collections.abc import Sequence
 from typing import Literal
 
 import numpy as np
@@ -11,116 +11,19 @@ from scipy.interpolate import interp1d
 
 from .._cfg import config
 from ..c_21cmfast import ffi, lib
+from ..drivers._global_initialization import init_c_state
+from ..drivers.global_evolution import GlobalEvolution, run_global_evolution
+from ..drivers.lightcone import LightCone
 from ._utils import _process_exitcode
-from .inputs import (
-    InputParameters,
-)
+from .inputs import InputParameters
 
 logger = logging.getLogger(__name__)
-
-# Ideally, backend functions that we access here should do all the broadcasting/initialisation themselves
-# These decorators are for lower functions which are called directly in one or two lines, like delta_crit
 
 # TODO: a lot of these assume input as numpy arrays via use of .shape, explicitly require this
 
 
-def broadcast_input_struct(inputs: InputParameters):
-    """Broadcast the parameters to the C library."""
-    lib.Broadcast_struct_global_all(
-        inputs.simulation_options.cstruct,
-        inputs.matter_options.cstruct,
-        inputs.cosmo_params.cstruct,
-        inputs.astro_params.cstruct,
-        inputs.astro_options.cstruct,
-        inputs.cosmo_tables.cstruct,
-    )
-
-
-def free_cosmo_tables():
-    """Free the memory of cosmo_tables_global that was allocated at the C backend."""
-    lib.Free_cosmo_tables_global()
-
-
-def broadcast_params(func: Callable) -> Callable:
-    """Broadcast the parameters to the C library before calling the function.
-
-    This should be added as a decorator to any function which accesses the
-    21cmFAST if it does not directly call `broadcast_input_struct`.
-    """
-
-    def wrapper(*args, inputs: InputParameters, **kwargs):
-        broadcast_input_struct(inputs)
-        try:
-            out = func(*args, inputs=inputs, **kwargs)
-        except:
-            # Always free on error, regardless of the flag
-            free_cosmo_tables()
-            raise  # Re-raise the original exception
-        else:
-            # Only free on success if the flag allows it
-            if kwargs.get("free_cosmo_tables", True):
-                free_cosmo_tables()
-            return out
-
-    return wrapper
-
-
-def init_backend_ps(func: Callable) -> Callable:
-    """Initialise the backend power-spectrum before calling the function.
-
-    This should be added as a decorator to any function which uses the cosmology
-    from the 21cmFAST backend without passing through our regular functions.
-    """
-
-    @broadcast_params
-    def wrapper(*args, **kwargs):
-        lib.init_ps()
-        return func(*args, **kwargs)
-
-    return wrapper
-
-
-def init_sigma_table(func: Callable) -> Callable:
-    """Initialise the the sigma interpolation table before calling the function.
-
-    This should be added as a decorator to any function which calls lib.EvaluateSigma
-    or the sigma tables directly.
-    """
-
-    @init_backend_ps
-    def wrapper(*args, inputs: InputParameters, **kwargs):
-        sigma_min_mass = kwargs.get("M_min", 1e5)
-        sigma_max_mass = kwargs.get("M_max", 1e16)
-        if inputs.matter_options.USE_INTERPOLATION_TABLES != "no-interpolation":
-            lib.initialiseSigmaMInterpTable(sigma_min_mass, sigma_max_mass)
-        return func(*args, inputs=inputs, **kwargs)
-
-    return wrapper
-
-
-def init_gl(func: Callable) -> Callable:
-    """Initialise the Gauss-Legendre integration if required before calling the function.
-
-    Calculates the abcissae weights and stores them as arrays in the backend when either of the
-    HMF integrals is set to use Gauss-Legendre integration. This should be added as a decorator to
-    any function which calls backend integrals directly.
-    """
-
-    @init_sigma_table
-    def wrapper(*args, inputs: InputParameters, **kwargs):
-        if "GAUSS-LEGENDRE" in (
-            inputs.astro_options.INTEGRATION_METHOD_ATOMIC,
-            inputs.astro_options.INTEGRATION_METHOD_MINI,
-        ):
-            # no defualt since GL mass limits are strict
-            lib.initialise_GL(np.log(kwargs.get("M_min")), np.log(kwargs.get("M_max")))
-        return func(*args, inputs=inputs, **kwargs)
-
-    return wrapper
-
-
-@broadcast_params
-def get_expected_nhalo(*, redshift: float, inputs: InputParameters, **kwargs) -> int:
+@init_c_state(sigma=True)
+def get_expected_nhalo(*, redshift: float, inputs: InputParameters) -> int:
     """Get the expected number of halos in a given box.
 
     Parameters
@@ -129,15 +32,30 @@ def get_expected_nhalo(*, redshift: float, inputs: InputParameters, **kwargs) ->
         The redshift at which to calculate the halo list.
     inputs: :class:`~InputParameters`
         The input parameters of the run
+
+    Returns
+    -------
+    n_halo : float
+        The expected number of halos in the box at the given redshift under the given model.
+
+    Raises
+    ------
+    ValueError :
+        If the matter options do not have a discrete halo model.
     """
+    if not inputs.matter_options.has_discrete_halos:
+        raise ValueError(
+            "SOURCE_MODEL must have a discrete halo model in order to calculate the expected number of halos in the box. "
+            "Change SOURCE_MODEL to either 'DEXM-ESF' or 'CHMF-SAMPLER' in order to use this function."
+        )
     return lib.expected_nhalo(
         redshift,
     )
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def get_halo_catalog_buffer_size(
-    *, redshift: float, inputs: InputParameters, min_size: int = 1000000, **kwargs
+    *, redshift: float, inputs: InputParameters, min_size: int = 1000000
 ) -> int:
     """Compute the required size of the memory buffer to hold a halo list.
 
@@ -154,7 +72,6 @@ def get_halo_catalog_buffer_size(
     hbuffer_size = get_expected_nhalo(
         redshift=redshift,
         inputs=inputs,
-        free_cosmo_tables=kwargs.get("free_cosmo_tables", True),
     )
     hbuffer_size = int((hbuffer_size + 1) * config["HALO_CATALOG_MEM_FACTOR"])
 
@@ -162,7 +79,195 @@ def get_halo_catalog_buffer_size(
     return int(max(hbuffer_size, min_size))
 
 
-@broadcast_params
+@init_c_state(broadcast_inputs=True)
+def get_atomic_cooling_mass_threshold(
+    *, redshifts: float | Sequence[float], inputs: InputParameters
+) -> float | np.ndarray:
+    """Get the atomic cooling threshold mass at a given redshift.
+
+    Parameters
+    ----------
+    redshifts : array-like
+        The redshifts at which to compute the atomic cooling threshold mass.
+    inputs: :class:`~InputParameters`
+        The input parameters of the run
+
+    Returns
+    -------
+    M_turn_acg : array-like
+        The atomic cooling threshold mass at the given redshifts.
+    """
+    vfunc = np.vectorize(lib.atomic_cooling_threshold, otypes=[np.float64])
+    return vfunc(redshifts)
+
+
+@init_c_state(broadcast_inputs=True)
+def get_molecular_cooling_threshold_with_feedbacks(
+    *,
+    redshifts: float | Sequence[float],
+    inputs: InputParameters,
+    J_LW_21: float | Sequence[float],
+    v_cb: float | Sequence[float],
+) -> float | np.ndarray:
+    """Get the molecular cooling threshold mass at a given redshift.
+
+    Parameters
+    ----------
+    redshifts : array-like
+        The redshifts at which to compute the molecular cooling threshold mass.
+    inputs: :class:`~InputParameters`
+        The input parameters of the run
+    J_LW_21 : array-like
+        The Lyman-Werner flux in units of 1e-21 erg/s/Hz/cm^2/sr at the given redshifts.
+    v_cb : array-like
+        The amplitude of the relative velocity between dark matter and baryons in units of km/s at the given redshifts.
+
+    Returns
+    -------
+    M_turn_m : array-like
+        The molecular cooling threshold mass at the given redshifts.
+    """
+    inputs_to_check = {
+        "J_LW_21": J_LW_21,
+        "v_cb": v_cb,
+    }
+
+    redshifts_shape = np.asarray(redshifts).shape
+    for name, value in inputs_to_check.items():
+        current_shape = np.asarray(value).shape
+        if current_shape != redshifts_shape:
+            raise ValueError(
+                f"The shapes of redshifts and {name} are not the same! "
+                f"Got {redshifts_shape} and {current_shape}."
+            )
+
+    vfunc = np.vectorize(
+        lib.molecular_cooling_threshold_with_feedbacks, otypes=[np.float64]
+    )
+    return vfunc(redshifts, J_LW_21, v_cb)
+
+
+@init_c_state(broadcast_inputs=True)
+def get_reionization_feedback_mass(
+    *,
+    redshifts: float | Sequence[float],
+    inputs: InputParameters,
+    ionisation_rate_G12: float | Sequence[float],
+    z_reion: float | Sequence[float],
+) -> float | np.ndarray:
+    """Get the reionization feedback mass at a given redshift.
+
+    Parameters
+    ----------
+    redshifts : array-like
+        The redshifts at which to compute the reionization feedback mass.
+    inputs: :class:`~InputParameters`
+        The input parameters of the run
+    ionisation_rate_G12 : array-like
+        The ionisation rate in units of 1e-12 s^-1 at the given redshifts.
+    z_reion : array-like
+        The reionisation redshift at the given redshifts.
+
+    Returns
+    -------
+    M_turn_r : array-like
+        The reionization feedback mass at the given redshifts.
+    """
+    inputs_to_check = {
+        "ionisation_rate_G12": ionisation_rate_G12,
+        "z_reion": z_reion,
+    }
+
+    redshifts_shape = np.asarray(redshifts).shape
+    for name, value in inputs_to_check.items():
+        current_shape = np.asarray(value).shape
+        if current_shape != redshifts_shape:
+            raise ValueError(
+                f"The shapes of redshifts and {name} are not the same! "
+                f"Got {redshifts_shape} and {current_shape}."
+            )
+
+    vfunc = np.vectorize(lib.reionization_feedback, otypes=[np.float64])
+    return vfunc(redshifts, ionisation_rate_G12, z_reion)
+
+
+@init_c_state(broadcast_inputs=True)
+def compute_mturns(
+    *,
+    inputs: InputParameters,
+    redshifts: float | Sequence[float],
+    J_LW_21: float | Sequence[float],
+    v_cb: float | Sequence[float],
+    ionisation_rate_G12: float | Sequence[float],
+    z_reion: float | Sequence[float],
+) -> tuple[float, float]:
+    """
+    Compute the turnover masses for both ACGs and MCGs at a given redshift.
+
+    Parameters
+    ----------
+    redshifts : array-like
+        The redshifts at which to compute the turnover masses.
+    J_LW_21 : array-like
+        The Lyman-Werner flux in units of 1e-21 erg/s/Hz/cm^2/sr at the given redshifts.
+    v_cb : array-like
+        The amplitude of the relative velocity between dark matter and baryons in units of km/s at the given redshifts.
+    ionisation_rate_G12 : array-like
+        The ionisation rate in units of 1e-12 s^-1 at the given redshifts.
+    z_reion : array-like
+        The reionisation redshift at the given redshifts.
+
+    Returns
+    -------
+    M_turn_acg : array-like
+        The turnover mass for atomic cooling halos at the given redshifts.
+    M_turn_mcg : array-like or None
+        The turnover mass for molecular cooling halos at the given redshifts.
+        Will be None if `USE_MCGS` is False.
+
+    Raises
+    ------
+    ValueError :
+        If the input arrays do not have the same shape.
+    """
+    inputs_to_check = {
+        "J_LW_21": J_LW_21,
+        "v_cb": v_cb,
+        "ionisation_rate_G12": ionisation_rate_G12,
+        "z_reion": z_reion,
+    }
+
+    redshifts_shape = np.asarray(redshifts).shape
+    for name, value in inputs_to_check.items():
+        current_shape = np.asarray(value).shape
+        if current_shape != redshifts_shape:
+            raise ValueError(
+                f"The shapes of redshifts and {name} are not the same! "
+                f"Got {redshifts_shape} and {current_shape}."
+            )
+
+    M_turn_acg_ffi = ffi.new("float *")
+    M_turn_mcg_ffi = ffi.new("float *")
+
+    def _scalar_call(z, j, v, g, zr):
+        lib.compute_mturns(z, j, v, g, zr, M_turn_acg_ffi, M_turn_mcg_ffi)
+        return M_turn_acg_ffi[0], M_turn_mcg_ffi[0]
+
+    vfunc = np.vectorize(_scalar_call, otypes=[np.float32, np.float32])
+    M_turn_acg, M_turn_mcg = vfunc(
+        redshifts, J_LW_21, v_cb, ionisation_rate_G12, z_reion
+    )
+
+    if not inputs.astro_options.USE_MCGS:
+        M_turn_mcg = None
+
+    if M_turn_acg.ndim == 0:  # scalar input case
+        M_turn_mcg_float = None if M_turn_mcg is None else float(M_turn_mcg)
+        return float(M_turn_acg), M_turn_mcg_float
+    return M_turn_acg, M_turn_mcg
+
+
+@init_c_state(broadcast_inputs=True)
 def compute_tau(
     *,
     redshifts: Sequence[float],
@@ -216,7 +321,7 @@ def compute_tau(
     )
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def compute_luminosity_function(
     *,
     redshifts: Sequence[float],
@@ -224,6 +329,8 @@ def compute_luminosity_function(
     nbins: int = 100,
     mturnovers: np.ndarray | None = None,
     mturnovers_mini: np.ndarray | None = None,
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
     component: Literal["both", "acg", "mcg"] = "both",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute a the luminosity function over a given number of bins and redshifts.
@@ -236,14 +343,16 @@ def compute_luminosity_function(
         The input parameters defining the simulation run.
     nbins : int, optional
         The number of luminosity bins to produce for the luminosity function.
-    mturnovers : array-like, optional
-        The turnover mass at each redshift for massive halos (ACGs).
-        Only required when USE_MINI_HALOS is True.
-    mturnovers_mini : array-like, optional
-        The turnover mass at each redshift for minihalos (MCGs).
-        Only required when USE_MINI_HALOS is True.
+    lightcone : :class:`~LightCone` or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : :class:`~GlobalEvolution` or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
     component : str, {'both', 'acg', 'mcg}
-        The component of the LF to be calculated.
+        The component of the LF to be calculated. Forced to be 'acg' if USE_MCGS is False.
 
     Returns
     -------
@@ -256,66 +365,49 @@ def compute_luminosity_function(
         Shape [nredshifts, nbins].
     """
     astro_options = inputs.astro_options
-    astro_params = inputs.astro_params
 
-    redshifts = np.array(redshifts, dtype="float32")
-    if astro_options.USE_MINI_HALOS:
-        if component in ["both", "acg"]:
-            if mturnovers is None:
-                raise ValueError(
-                    "calculating ACG LFs with mini-halo feature requires users to "
-                    "specify mturnovers!"
-                )
+    redshifts = np.array(redshifts, dtype="float64")
 
-            mturnovers = np.array(mturnovers, dtype=np.float32)
-            if len(mturnovers) != len(redshifts):
-                raise ValueError(
-                    f"mturnovers ({len(mturnovers)}) does not match the length of "
-                    f"redshifts ({len(redshifts)})"
-                )
-        if component in ["both", "mcg"]:
-            if mturnovers_mini is None:
-                raise ValueError(
-                    "calculating MCG LFs with mini-halo feature requires users to "
-                    "specify mturnovers_MINI!"
-                )
+    if (mturnovers is not None) or (mturnovers_mini is not None):
+        raise TypeError(
+            "`mturnovers` and `mturnovers_mini` have been removed. "
+            "Please use the `lightcone` or `global_evolution` arguments instead, "
+            "or leave unspecified and they will be estimated automatically."
+        )
 
-            mturnovers_mini = np.array(mturnovers_mini, dtype="float32")
-            if len(mturnovers_mini) != len(redshifts):
-                raise ValueError(
-                    f"mturnovers_MINI ({len(mturnovers)}) does not match the length of "
-                    f"redshifts ({len(redshifts)})"
-                )
-
-    else:
-        mturnovers = (
-            np.zeros(len(redshifts), dtype=np.float32) + 10**astro_params.M_TURN
+    if not astro_options.USE_MCGS and component != "acg":
+        warnings.warn(
+            "USE_MCGS is False, so only ACG LFs are computed.",
+            stacklevel=2,
         )
         component = "acg"
 
-    lfunc = np.zeros(len(redshifts) * nbins)
-    Muvfunc = np.zeros(len(redshifts) * nbins)
-    Mhfunc = np.zeros(len(redshifts) * nbins)
+    log10mturns_acg, log10mturns_mcg = _get_log10mturns_helper(
+        inputs=inputs,
+        redshifts=redshifts,
+        lightcone=lightcone,
+        global_evolution=global_evolution,
+        component=component if component == "acg" else "both",
+    )
 
-    lfunc.shape = (len(redshifts), nbins)
-    Muvfunc.shape = (len(redshifts), nbins)
-    Mhfunc.shape = (len(redshifts), nbins)
+    mturns_acg = pow(10.0, log10mturns_acg)
+    mturns_mcg = pow(10.0, log10mturns_mcg)
 
-    c_Muvfunc = ffi.cast("double *", ffi.from_buffer(Muvfunc))
-    c_Mhfunc = ffi.cast("double *", ffi.from_buffer(Mhfunc))
-    c_lfunc = ffi.cast("double *", ffi.from_buffer(lfunc))
+    lfunc_acg = np.zeros((len(redshifts), nbins))
+    Muvfunc_acg = np.zeros((len(redshifts), nbins))
+    Mhfunc_acg = np.zeros((len(redshifts), nbins))
 
-    lfunc_MINI = np.zeros(len(redshifts) * nbins)
-    Muvfunc_MINI = np.zeros(len(redshifts) * nbins)
-    Mhfunc_MINI = np.zeros(len(redshifts) * nbins)
+    c_Muvfunc_acg = ffi.cast("double *", ffi.from_buffer(Muvfunc_acg))
+    c_Mhfunc_acg = ffi.cast("double *", ffi.from_buffer(Mhfunc_acg))
+    c_lfunc_acg = ffi.cast("double *", ffi.from_buffer(lfunc_acg))
 
-    lfunc_MINI.shape = (len(redshifts), nbins)
-    Muvfunc_MINI.shape = (len(redshifts), nbins)
-    Mhfunc_MINI.shape = (len(redshifts), nbins)
+    lfunc_mcg = np.zeros((len(redshifts), nbins))
+    Muvfunc_mcg = np.zeros((len(redshifts), nbins))
+    Mhfunc_mcg = np.zeros((len(redshifts), nbins))
 
-    c_Muvfunc_MINI = ffi.cast("double *", ffi.from_buffer(Muvfunc_MINI))
-    c_Mhfunc_MINI = ffi.cast("double *", ffi.from_buffer(Mhfunc_MINI))
-    c_lfunc_MINI = ffi.cast("double *", ffi.from_buffer(lfunc_MINI))
+    c_Muvfunc_mcg = ffi.cast("double *", ffi.from_buffer(Muvfunc_mcg))
+    c_Mhfunc_mcg = ffi.cast("double *", ffi.from_buffer(Mhfunc_mcg))
+    c_lfunc_mcg = ffi.cast("double *", ffi.from_buffer(lfunc_mcg))
 
     if component in ("both", "acg"):
         # Run the C code
@@ -323,11 +415,12 @@ def compute_luminosity_function(
             nbins,
             1,
             len(redshifts),
-            ffi.cast("float *", ffi.from_buffer(redshifts)),
-            ffi.cast("float *", ffi.from_buffer(mturnovers)),
-            c_Muvfunc,
-            c_Mhfunc,
-            c_lfunc,
+            ffi.cast("double *", ffi.from_buffer(redshifts)),
+            ffi.cast("double *", ffi.from_buffer(mturns_acg)),
+            ffi.cast("double *", ffi.from_buffer(mturns_mcg)),
+            c_Muvfunc_acg,
+            c_Mhfunc_acg,
+            c_lfunc_acg,
         )
 
         _process_exitcode(
@@ -346,11 +439,12 @@ def compute_luminosity_function(
             nbins,
             2,
             len(redshifts),
-            ffi.cast("float *", ffi.from_buffer(redshifts)),
-            ffi.cast("float *", ffi.from_buffer(mturnovers_mini)),
-            c_Muvfunc_MINI,
-            c_Mhfunc_MINI,
-            c_lfunc_MINI,
+            ffi.cast("double *", ffi.from_buffer(redshifts)),
+            ffi.cast("double *", ffi.from_buffer(mturns_acg)),
+            ffi.cast("double *", ffi.from_buffer(mturns_mcg)),
+            c_Muvfunc_mcg,
+            c_Mhfunc_mcg,
+            c_lfunc_mcg,
         )
 
         _process_exitcode(
@@ -365,79 +459,55 @@ def compute_luminosity_function(
 
     if component == "both":
         # redo the Muv range using the faintest (most likely MINI) and the brightest (most likely massive)
-        lfunc_all = np.zeros(len(redshifts) * nbins)
-        Muvfunc_all = np.zeros(len(redshifts) * nbins)
-        Mhfunc_all = np.zeros(len(redshifts) * nbins * 2)
-
-        lfunc_all.shape = (len(redshifts), nbins)
-        Muvfunc_all.shape = (len(redshifts), nbins)
-        Mhfunc_all.shape = (len(redshifts), nbins, 2)
+        lfunc_all = np.zeros((len(redshifts), nbins))
+        Muvfunc_all = np.zeros((len(redshifts), nbins))
+        Mhfunc_all = np.zeros((len(redshifts), nbins, 2))
 
         for iz in range(len(redshifts)):
             Muvfunc_all[iz] = np.linspace(
-                np.min([Muvfunc.min(), Muvfunc_MINI.min()]),
-                np.max([Muvfunc.max(), Muvfunc_MINI.max()]),
+                np.min([Muvfunc_acg.min(), Muvfunc_mcg.min()]),
+                np.max([Muvfunc_acg.max(), Muvfunc_mcg.max()]),
                 nbins,
             )
             lfunc_all[iz] = np.log10(
                 10
                 ** (
-                    interp1d(Muvfunc[iz], lfunc[iz], fill_value="extrapolate")(
+                    interp1d(Muvfunc_acg[iz], lfunc_acg[iz], fill_value="extrapolate")(
                         Muvfunc_all[iz]
                     )
                 )
                 + 10
                 ** (
-                    interp1d(
-                        Muvfunc_MINI[iz], lfunc_MINI[iz], fill_value="extrapolate"
-                    )(Muvfunc_all[iz])
+                    interp1d(Muvfunc_mcg[iz], lfunc_mcg[iz], fill_value="extrapolate")(
+                        Muvfunc_all[iz]
+                    )
                 )
             )
             Mhfunc_all[iz] = np.array(
                 [
-                    interp1d(Muvfunc[iz], Mhfunc[iz], fill_value="extrapolate")(
+                    interp1d(Muvfunc_acg[iz], Mhfunc_acg[iz], fill_value="extrapolate")(
                         Muvfunc_all[iz]
                     ),
-                    interp1d(
-                        Muvfunc_MINI[iz], Mhfunc_MINI[iz], fill_value="extrapolate"
-                    )(Muvfunc_all[iz]),
+                    interp1d(Muvfunc_mcg[iz], Mhfunc_mcg[iz], fill_value="extrapolate")(
+                        Muvfunc_all[iz]
+                    ),
                 ],
             ).T
         lfunc_all[lfunc_all <= -30] = np.nan
         return Muvfunc_all, Mhfunc_all, lfunc_all
     elif component == "acg":
-        lfunc[lfunc <= -30] = np.nan
-        return Muvfunc, Mhfunc, lfunc
+        lfunc_acg[lfunc_acg <= -30] = np.nan
+        return Muvfunc_acg, Mhfunc_acg, lfunc_acg
     elif component == "mcg":
-        lfunc_MINI[lfunc_MINI <= -30] = np.nan
-        return Muvfunc_MINI, Mhfunc_MINI, lfunc_MINI
+        lfunc_mcg[lfunc_mcg <= -30] = np.nan
+        return Muvfunc_mcg, Mhfunc_mcg, lfunc_mcg
     else:
         raise ValueError(
             f"Unknown component '{component}'. Must be 'both', 'acg' or 'mcg'"
         )
 
 
-@cache
-def construct_fftw_wisdoms(
-    *,
-    use_fftw_wisdom: bool,
-) -> int:
-    """Construct all necessary FFTW wisdoms.
-
-    Parameters
-    ----------
-    USE_FFTW_WISDOM : bool
-        Whether we are interested in having FFTW wisdoms.
-
-    """
-    # Run the C code
-    if use_fftw_wisdom:
-        return lib.CreateFFTWWisdoms()
-    else:
-        return 0
-
-
-@init_backend_ps
+@init_c_state(ps=True)
 def get_matter_power_values(
     *,
     inputs: InputParameters,
@@ -447,26 +517,26 @@ def get_matter_power_values(
     return np.vectorize(lib.power_in_k)(k_values)
 
 
-@init_backend_ps
+@init_c_state(ps=True)
 def get_vcb_power_values(
     *,
     inputs: InputParameters,
     k_values: Sequence[float],
 ):
     """Evaluate the vcb power spectrum (at kinematic decoupling) at a certain scale from the 21cmFAST backend."""
-    if inputs.matter_options.USE_RELATIVE_VELOCITIES:
+    if inputs.matter_options.V_CB_MODEL == "FLUCTS":
         return np.vectorize(lib.power_in_vcb)(k_values)
     else:
         raise ValueError(
-            "inputs.matter_options.USE_RELATIVE_VELOCITIES must be True in order to compute the v_cb power spectrum."
+            "inputs.matter_options.V_CB_MODEL must be 'FLUCTS' in order to compute the v_cb power spectrum."
         )
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_sigma(
     *,
     inputs: InputParameters,
-    masses: NDArray[float],
+    masses: NDArray[np.floating],
 ):
     """
     Evaluate the variance of a mass scale.
@@ -487,7 +557,7 @@ def evaluate_sigma(
     return sigma, dsigmasq
 
 
-@init_backend_ps
+@init_c_state(broadcast_inputs=True)
 def get_growth_factor(
     *,
     inputs: InputParameters,
@@ -517,7 +587,7 @@ def get_condition_mass(inputs: InputParameters, R: float):
     return volume * rhocrit
 
 
-@broadcast_params
+@init_c_state(broadcast_inputs=True)
 def get_delta_crit(*, inputs: InputParameters, mass: float, redshift: float):
     """Get the critical collapse density given a mass, redshift and parameters."""
     sigma, _ = evaluate_sigma(inputs=inputs, masses=np.array([mass]))
@@ -531,10 +601,10 @@ def get_delta_crit_nu(hmf_int_flag: int, sigma: float, growth: float):
     return lib.get_delta_crit(hmf_int_flag, sigma, growth)
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_condition_integrals(
     inputs: InputParameters,
-    cond_array: NDArray[float],
+    cond_array: NDArray[np.floating],
     redshift: float,
     redshift_prev: float | None = None,
 ):
@@ -560,13 +630,13 @@ def evaluate_condition_integrals(
     return n_halo, m_coll
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def integrate_chmf_interval(
     inputs: InputParameters,
     redshift: float,
-    lnm_lower: NDArray[float],
-    lnm_upper: NDArray[float],
-    cond_values: NDArray[float],
+    lnm_lower: NDArray[np.floating],
+    lnm_upper: NDArray[np.floating],
+    cond_values: NDArray[np.floating],
     redshift_prev: float | None = None,
 ):
     """Evaluate conditional mass function integrals at a range of mass intervals."""
@@ -593,11 +663,11 @@ def integrate_chmf_interval(
     return out_prob
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_inverse_table(
     inputs: InputParameters,
-    cond_array: NDArray[float],
-    probabilities: NDArray[float],
+    cond_array: NDArray[np.floating],
+    probabilities: NDArray[np.floating],
     redshift: float,
     redshift_prev: float | None = None,
 ):
@@ -627,10 +697,10 @@ def evaluate_inverse_table(
     return masses
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_FgtrM_cond(
     inputs: InputParameters,
-    densities: NDArray[float],
+    densities: NDArray[np.floating],
     redshift: float,
     R: float,
 ):
@@ -639,7 +709,7 @@ def evaluate_FgtrM_cond(
     fcoll = np.zeros_like(densities)
     dfcoll = np.zeros_like(densities)
 
-    lib.get_conditional_FgtrM(
+    lib.get_conditional_fcoll_eps(
         redshift,
         R,
         densities.size,
@@ -650,168 +720,397 @@ def evaluate_FgtrM_cond(
     return fcoll, dfcoll
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_SFRD_z(
     *,
     inputs: InputParameters,
-    redshifts: NDArray[float],
-    log10mturns: NDArray[float],
+    redshifts: NDArray[np.floating],
+    log10mturns: NDArray[np.floating] | None = None,
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
 ):
-    """Evaluate the global star formation rate density expected at a range of redshifts."""
-    if redshifts.shape != log10mturns.shape:
-        raise ValueError(
-            f"the shapes of the input arrays `redshifts` {redshifts.shape} and `log10mturns` {log10mturns.shape}"
-            " must be equal."
+    """
+    Evaluate the global star formation rate density (in units of M_sun/s/Mpc^3) expected at a range of redshifts.
+
+    Parameters
+    ----------
+    inputs: :class:`~InputParameters`
+        The input parameters defining the simulation run.
+    redshifts : array-like
+        The redshifts at which to compute the SFRD.
+    lightcone : :class:`~LightCone` or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : :class:`~GlobalEvolution` or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
+
+    Returns
+    -------
+    sfrd_acg : np.ndarray
+        The global star formation rate density at the given redshifts for ACGs.
+    sfrd_mcg : np.ndarray or None
+        The global star formation rate density at the given redshifts for MCGs.
+        Will be None if `USE_MCGS` is False.
+    """
+    if log10mturns is not None:
+        raise TypeError(
+            "`log10mturns` has been removed. "
+            "Please use the `lightcone` or `global_evolution` arguments instead, "
+            "or leave unspecified and they will be estimated automatically."
         )
 
-    redshifts = redshifts.astype("f8")
-    log10mturns = log10mturns.astype("f8")
-    sfrd = np.zeros_like(redshifts)
-    sfrd_mini = np.zeros_like(redshifts)
-
-    lib.get_global_SFRD_z(
-        redshifts.size,
-        ffi.cast("double *", ffi.from_buffer(redshifts)),
-        ffi.cast("double *", ffi.from_buffer(log10mturns)),
-        ffi.cast("double *", ffi.from_buffer(sfrd)),
-        ffi.cast("double *", ffi.from_buffer(sfrd_mini)),
+    log10mturns_acg, log10mturns_mcg = _get_log10mturns_helper(
+        inputs=inputs,
+        redshifts=redshifts,
+        lightcone=lightcone,
+        global_evolution=global_evolution,
+        component="both" if inputs.astro_options.USE_MCGS else "acg",
     )
 
-    return sfrd, sfrd_mini
+    redshifts = np.asarray(redshifts).astype("f8")
+    log10mturns_acg = log10mturns_acg.astype("f8")
+    log10mturns_mcg = log10mturns_mcg.astype("f8")
+    sfrd_acg = np.zeros_like(redshifts)
+    sfrd_mcg = np.zeros_like(redshifts)
+
+    lib.get_unconditional_sfrd(
+        redshifts.size,
+        ffi.cast("double *", ffi.from_buffer(redshifts)),
+        ffi.cast("double *", ffi.from_buffer(log10mturns_acg)),
+        ffi.cast("double *", ffi.from_buffer(log10mturns_mcg)),
+        ffi.cast("double *", ffi.from_buffer(sfrd_acg)),
+        ffi.cast("double *", ffi.from_buffer(sfrd_mcg)),
+    )
+    if not inputs.astro_options.USE_MCGS:
+        sfrd_mcg = None
+
+    return sfrd_acg, sfrd_mcg
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_Nion_z(
     *,
     inputs: InputParameters,
-    redshifts: NDArray[float],
-    log10mturns: NDArray[float],
+    redshifts: NDArray[np.floating],
+    log10mturns: NDArray[np.floating] | None = None,
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
 ):
-    """Evaluate the global ionising emissivity expected at a range of redshifts."""
-    if redshifts.shape != log10mturns.shape:
-        raise ValueError(
-            "the shapes of the input arrays `redshifts` and `log10mturns`"
-            " must be equal."
+    """
+    Evaluate the global number of ionising photons per baryon, expected at a range of redshifts.
+
+    Parameters
+    ----------
+    inputs: :class:`~InputParameters`
+        The input parameters defining the simulation run.
+    redshifts : array-like
+        The redshifts at which to compute Nion.
+    lightcone : :class:`~LightCone` or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : :class:`~GlobalEvolution` or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
+
+    Returns
+    -------
+    nion_acg : np.ndarray
+        The global number of ionising photons per baryon at the given redshifts for ACGs.
+    nion_mcg : np.ndarray or None
+        The global number of ionising photons per baryon at the given redshifts for MCGs.
+        Will be None if `USE_MCGS` is False.
+    """
+    if log10mturns is not None:
+        raise TypeError(
+            "`log10mturns` has been removed. "
+            "Please use the `lightcone` or `global_evolution` arguments instead, "
+            "or leave unspecified and they will be estimated automatically."
         )
 
-    redshifts = redshifts.astype("f8")
-    log10mturns = log10mturns.astype("f8")
-    nion = np.zeros_like(redshifts)
-    nion_mini = np.zeros_like(redshifts)
-
-    lib.get_global_Nion_z(
-        redshifts.size,
-        ffi.cast("double *", ffi.from_buffer(redshifts)),
-        ffi.cast("double *", ffi.from_buffer(log10mturns)),
-        ffi.cast("double *", ffi.from_buffer(nion)),
-        ffi.cast("double *", ffi.from_buffer(nion_mini)),
+    log10mturns_acg, log10mturns_mcg = _get_log10mturns_helper(
+        inputs=inputs,
+        redshifts=redshifts,
+        lightcone=lightcone,
+        global_evolution=global_evolution,
+        component="both" if inputs.astro_options.USE_MCGS else "acg",
     )
 
-    return nion, nion_mini
+    redshifts = np.asarray(redshifts).astype("f8")
+    log10mturns_acg = log10mturns_acg.astype("f8")
+    log10mturns_mcg = log10mturns_mcg.astype("f8")
+    nion_acg = np.zeros_like(redshifts)
+    nion_mcg = np.zeros_like(redshifts)
+
+    lib.get_unconditional_nion(
+        redshifts.size,
+        ffi.cast("double *", ffi.from_buffer(redshifts)),
+        ffi.cast("double *", ffi.from_buffer(log10mturns_acg)),
+        ffi.cast("double *", ffi.from_buffer(log10mturns_mcg)),
+        ffi.cast("double *", ffi.from_buffer(nion_acg)),
+        ffi.cast("double *", ffi.from_buffer(nion_mcg)),
+    )
+
+    if not inputs.astro_options.USE_MCGS:
+        nion_mcg = None
+
+    return nion_acg, nion_mcg
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_SFRD_cond(
     *,
     inputs: InputParameters,
     redshift: float,
     radius: float,
-    densities: NDArray[float],
-    log10mturns: NDArray[float],
+    densities: NDArray[np.floating],
+    log10mturns: NDArray[np.floating] | None = None,
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
 ):
-    """Evaluate the conditional star formation rate density expected at a range of densities."""
-    if densities.shape != log10mturns.shape:
-        raise ValueError(
-            "the shapes of the input arrays `densities` and `log10mturns` must be equal"
+    """
+    Evaluate the conditional star formation rate density (in units of M_sun/s/Mpc^3) expected at a range of densities.
+
+    Parameters
+    ----------
+    inputs: :class:`~InputParameters`
+        The input parameters defining the simulation run.
+    redshift : float
+        The redshift at which to compute the SFRD.
+    radius : float
+        The radius of the region at which to compute the conditional SFRD.
+    densities : array-like
+        The densities at which to compute the conditional SFRD.
+    lightcone : :class:`~LightCone` or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : :class:`~GlobalEvolution` or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
+
+    Returns
+    -------
+    sfrd_acg : np.ndarray
+        The conditional star formation rate density at the given redshift and radius for ACGs.
+    sfrd_mcg : np.ndarray or None
+        The conditional star formation rate density at the given redshift and radius for MCGs.
+        Will be None if `USE_MCGS` is False.
+
+    Notes
+    -----
+    This function estimates the conditional SFRD by using the global turnover masses.
+    In reality, these turnover masses do not depend solely on redshift, but also on the local
+    density field, as well on its environment and history. Since it is impossible to well-define
+    the conditional SFRD in given region by only providing redshift and density, we approximate
+    the used turnover masses in this calculation to be the global ones.
+    """
+    if log10mturns is not None:
+        raise TypeError(
+            "`log10mturns` has been removed. "
+            "Please use the `lightcone` or `global_evolution` arguments instead, "
+            "or leave unspecified and they will be estimated automatically."
         )
 
-    densities = densities.astype("f8")
-    log10mturns = log10mturns.astype("f8")
-    sfrd = np.zeros_like(densities)
-    sfrd_mini = np.zeros_like(densities)
+    log10mturn_acg, log10mturn_mcg = _get_log10mturns_helper(
+        inputs=inputs,
+        redshifts=redshift,
+        lightcone=lightcone,
+        global_evolution=global_evolution,
+        component="both" if inputs.astro_options.USE_MCGS else "acg",
+    )
 
-    lib.get_conditional_SFRD(
+    densities = densities.astype("f8")
+    sfrd_acg = np.zeros_like(densities)
+    sfrd_mcg = np.zeros_like(densities)
+
+    lib.get_conditional_sfrd(
         redshift,
         radius,
         densities.size,
         ffi.cast("double *", ffi.from_buffer(densities)),
-        ffi.cast("double *", ffi.from_buffer(log10mturns)),
-        ffi.cast("double *", ffi.from_buffer(sfrd)),
-        ffi.cast("double *", ffi.from_buffer(sfrd_mini)),
+        log10mturn_acg,
+        log10mturn_mcg,
+        ffi.cast("double *", ffi.from_buffer(sfrd_acg)),
+        ffi.cast("double *", ffi.from_buffer(sfrd_mcg)),
     )
 
-    return sfrd, sfrd_mini
+    if not inputs.astro_options.USE_MCGS:
+        sfrd_mcg = None
+
+    return sfrd_acg, sfrd_mcg
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_Nion_cond(
     *,
     inputs: InputParameters,
     redshift: float,
     radius: float,
-    densities: NDArray[float],
-    l10mturns_acg: NDArray[float],
-    l10mturns_mcg: NDArray[float],
+    densities: NDArray[np.floating],
+    l10mturns_acg: NDArray[np.floating] | None = None,
+    l10mturns_mcg: NDArray[np.floating] | None = None,
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
 ):
-    """Evaluate the conditional ionising emissivity expected at a range of densities."""
-    if not (densities.shape == l10mturns_mcg.shape == l10mturns_acg.shape):
-        raise ValueError(
-            "the shapes of the input arrays `densities` and `log10mturns_x` must be equal"
+    """
+    Evaluate the global number of ionising photons per baryon, expected at a range of densities.
+
+    Parameters
+    ----------
+    inputs: :class:`~InputParameters`
+        The input parameters defining the simulation run.
+    redshift : float
+        The redshift at which to compute Nion.
+    radius : float
+        The radius of the region at which to compute the conditional Nion.
+    densities : array-like
+        The densities at which to compute the conditional Nion.
+    lightcone : :class:`~LightCone` or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : :class:`~GlobalEvolution` or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
+
+    Returns
+    -------
+    nion_acg : np.ndarray
+        The conditional number of ionising photons per baryon at the given redshift and radius for ACGs.
+    nion_mcg : np.ndarray or None
+        The conditional number of ionising photons per baryon at the given redshift and radius for MCGs.
+        Will be None if `USE_MCGS` is False.
+
+    Notes
+    -----
+    This function estimates the conditional N_ion by using the global turnover masses.
+    In reality, these turnover masses do not depend solely on redshift, but also on the local
+    density field, as well on its environment and history. Since it is impossible to well-define
+    the conditional N_ion in given region by only providing redshift and density, we approximate
+    the used turnover masses in this calculation to be the global ones.
+    """
+    if (l10mturns_acg is not None) or (l10mturns_mcg is not None):
+        raise TypeError(
+            "`l10mturns_acg` and `l10mturns_mcg` have been removed. "
+            "Please use the `lightcone` or `global_evolution` arguments instead, "
+            "or leave unspecified and they will be estimated automatically."
         )
 
-    densities = densities.astype("f8")
-    l10mturns_acg = l10mturns_acg.astype("f8")
-    l10mturns_mcg = l10mturns_mcg.astype("f8")
-    nion = np.zeros_like(densities)
-    nion_mini = np.zeros_like(densities)
+    log10mturn_acg, log10mturn_mcg = _get_log10mturns_helper(
+        inputs=inputs,
+        redshifts=redshift,
+        lightcone=lightcone,
+        global_evolution=global_evolution,
+        component="both" if inputs.astro_options.USE_MCGS else "acg",
+    )
 
-    lib.get_conditional_Nion(
+    densities = densities.astype("f8")
+    nion_acg = np.zeros_like(densities)
+    nion_mcg = np.zeros_like(densities)
+
+    lib.get_conditional_nion(
         redshift,
         radius,
         densities.size,
         ffi.cast("double *", ffi.from_buffer(densities)),
-        ffi.cast("double *", ffi.from_buffer(l10mturns_acg)),
-        ffi.cast("double *", ffi.from_buffer(l10mturns_mcg)),
-        ffi.cast("double *", ffi.from_buffer(nion)),
-        ffi.cast("double *", ffi.from_buffer(nion_mini)),
+        log10mturn_acg,
+        log10mturn_mcg,
+        ffi.cast("double *", ffi.from_buffer(nion_acg)),
+        ffi.cast("double *", ffi.from_buffer(nion_mcg)),
     )
 
-    return nion, nion_mini
+    if not inputs.astro_options.USE_MCGS:
+        nion_mcg = None
+
+    return nion_acg, nion_mcg
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def evaluate_Xray_cond(
     *,
     inputs: InputParameters,
     redshift: float,
     radius: float,
-    densities: NDArray[float],
-    log10mturns: NDArray[float],
+    densities: NDArray[np.floating],
+    log10mturns: NDArray[np.floating] | None = None,
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
 ):
-    """Evaluate the conditional star formation rate density expected at a range of densities."""
-    if densities.shape != log10mturns.shape:
-        raise ValueError(
-            "the shapes of the input arrays `cond_array` and `probabilities"
-            " must be equal."
+    """
+    Evaluate the conditional X-ray emissivity (in units of erg/s/Mpc^3) expected at a range of densities.
+
+    Parameters
+    ----------
+    inputs: :class:`~InputParameters`
+        The input parameters defining the simulation run.
+    redshift : float
+        The redshift at which to compute the conditional X-ray emissivity.
+    radius : float
+        The radius of the region at which to compute the conditional X-ray emissivity.
+    densities : array-like
+        The densities at which to compute the conditional X-ray emissivity.
+    lightcone : :class:`~LightCone` or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : :class:`~GlobalEvolution` or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
+
+    Returns
+    -------
+    xray_emissivity : np.ndarray
+        The conditional X-ray emissivity at the given redshift and radius for ACGs and MCGs combined.
+
+    Notes
+    -----
+    This function estimates the conditional X-ray emissivity by using the global turnover masses.
+    In reality, these turnover masses do not depend solely on redshift, but also on the local
+    density field, as well on its environment and history. Since it is impossible to well-define
+    the conditional X-ray emissivity in given region by only providing redshift and density, we approximate
+    the used turnover masses in this calculation to be the global ones.
+
+    """
+    if log10mturns is not None:
+        raise TypeError(
+            "`log10mturns` has been removed. "
+            "Please use the `lightcone` or `global_evolution` arguments instead, "
+            "or leave unspecified and they will be estimated automatically."
         )
 
-    densities = densities.astype("f8")
-    log10mturns = log10mturns.astype("f8")
-    xray = np.zeros_like(densities)
+    log10mturn_acg, log10mturn_mcg = _get_log10mturns_helper(
+        inputs=inputs,
+        redshifts=redshift,
+        lightcone=lightcone,
+        global_evolution=global_evolution,
+        component="both" if inputs.astro_options.USE_MCGS else "acg",
+    )
 
-    lib.get_conditional_Xray(
+    densities = densities.astype("f8")
+    xray_emissivity = np.zeros_like(densities)
+
+    lib.get_conditional_xray_emissivity(
         redshift,
         radius,
         densities.size,
         ffi.cast("double *", ffi.from_buffer(densities)),
-        ffi.cast("double *", ffi.from_buffer(log10mturns)),
-        ffi.cast("double *", ffi.from_buffer(xray)),
+        log10mturn_acg,
+        log10mturn_mcg,
+        ffi.cast("double *", ffi.from_buffer(xray_emissivity)),
     )
 
-    return xray
+    return xray_emissivity
 
 
-@broadcast_params
+@init_c_state(sigma=True)
 def sample_halos_from_conditions(
     *,
     inputs: InputParameters,
@@ -864,20 +1163,20 @@ def sample_halos_from_conditions(
     }
 
 
-@broadcast_params
+@init_c_state(broadcast_inputs=True)
 def convert_halo_properties(
     *,
     redshift: float,
     inputs: InputParameters,
-    halo_masses: NDArray[float],
-    star_rng: NDArray[float],
-    sfr_rng: NDArray[float],
-    xray_rng: NDArray[float],
-    halo_coords: NDArray[float] | None = None,
-    vcb_grid: NDArray[float] | None = None,
-    J_21_LW_grid: NDArray[float] | None = None,
-    z_re_grid: NDArray[float] | None = None,
-    Gamma12_grid: NDArray[float] | None = None,
+    halo_masses: NDArray[np.floating],
+    star_rng: NDArray[np.floating],
+    sfr_rng: NDArray[np.floating],
+    xray_rng: NDArray[np.floating],
+    halo_coords: NDArray[np.floating] | None = None,
+    vcb_grid: NDArray[np.floating] | None = None,
+    J_21_LW_grid: NDArray[np.floating] | None = None,
+    z_re_grid: NDArray[np.floating] | None = None,
+    Gamma12_grid: NDArray[np.floating] | None = None,
 ):
     """
     Convert a halo catalogue's mass and RNG fields to halo properties.
@@ -889,33 +1188,81 @@ def convert_halo_properties(
         stellar mass (ACG)
         star formation rate (ACG)
         xray luminosity (combined)
-        ionising emissivity (combined)
+        ionising emissivity, N_ion (combined)
         escape-fraction weighted SFR (combined)
         stellar mass (MCG)
         star formation rate (MCG)
         ACG turnover mass
         MCG turnover mass
-        Reionization turnover mass
-        Metallicity
+        Metallicity (ACG)
     """
     # single element zero array to act as the grids (vcb, J_21_LW, z_reion, Gamma12)
     if not (halo_masses.shape == star_rng.shape == sfr_rng.shape == xray_rng.shape):
         raise ValueError("Halo masses and rng shapes must be identical.")
 
     n_halos = halo_masses.size
-    out_buffer = np.zeros((n_halos, 12), dtype="f4")
+    out_buffer = np.zeros((n_halos, 11), dtype="f4")
     lo_dim = (inputs.simulation_options.HII_DIM,) * 3
 
     if halo_coords is None:
-        halo_coords = np.zeros(3 * n_halos)
+        if (
+            inputs.astro_options.USE_MCGS
+            or inputs.astro_options.USE_REIONIZATION_PHOTOHEATING_FEEDBACK
+        ):
+            raise ValueError(
+                "halo_coords must be provided if USE_MCGS or USE_REIONIZATION_PHOTOHEATING_FEEDBACK is True."
+            )
+        else:
+            halo_coords = np.zeros((n_halos, 3))
     if vcb_grid is None:
-        vcb_grid = np.zeros(lo_dim)
+        if (
+            inputs.astro_options.USE_MCGS
+            and inputs.matter_options.V_CB_MODEL == "FLUCTS"
+        ):
+            raise ValueError(
+                "vcb_grid must be provided if USE_MCGS is True and V_CB_MODEL is 'FLUCTS'."
+            )
+        else:
+            vcb_grid = np.zeros(lo_dim)
     if J_21_LW_grid is None:
-        J_21_LW_grid = np.zeros(lo_dim)
+        if inputs.astro_options.USE_MCGS:
+            raise ValueError("J_21_LW_grid must be provided if USE_MCGS is True.")
+        else:
+            J_21_LW_grid = np.zeros(lo_dim)
     if z_re_grid is None:
-        z_re_grid = np.zeros(lo_dim)
+        if inputs.astro_options.USE_REIONIZATION_PHOTOHEATING_FEEDBACK:
+            raise ValueError(
+                "z_re_grid must be provided if USE_REIONIZATION_PHOTOHEATING_FEEDBACK is True."
+            )
+        else:
+            z_re_grid = np.zeros(lo_dim)
     if Gamma12_grid is None:
-        Gamma12_grid = np.zeros(lo_dim)
+        if inputs.astro_options.USE_REIONIZATION_PHOTOHEATING_FEEDBACK:
+            raise ValueError(
+                "Gamma12_grid must be provided if USE_REIONIZATION_PHOTOHEATING_FEEDBACK is True."
+            )
+        else:
+            Gamma12_grid = np.zeros(lo_dim)
+
+    if halo_coords.shape != (n_halos, 3):
+        raise ValueError(
+            f"halo_coords must be of shape (n_halos, 3)={(n_halos, 3)}, got {halo_coords.shape}."
+        )
+
+    inputs_to_check = {
+        "J_21_LW_grid": J_21_LW_grid,
+        "vcb_grid": vcb_grid,
+        "Gamma12_grid": Gamma12_grid,
+        "z_re_grid": z_re_grid,
+    }
+
+    for name, value in inputs_to_check.items():
+        current_shape = np.asarray(value).shape
+        if current_shape != lo_dim:
+            raise ValueError(
+                f"The shape of {name} is inconsistent with HII_DIM^3! "
+                f"Got {current_shape} and {lo_dim}."
+            )
 
     vcb_grid = vcb_grid.astype("f4")
     J_21_LW_grid = J_21_LW_grid.astype("f4")
@@ -943,25 +1290,24 @@ def convert_halo_properties(
         ffi.cast("float *", out_buffer.ctypes.data),
     )
 
-    out_buffer = out_buffer.reshape(n_halos, 12)
+    out_buffer = out_buffer.reshape(n_halos, 11)
 
     return {
         "halo_mass": out_buffer[:, 0].reshape(halo_masses.shape),
-        "halo_stars": out_buffer[:, 1].reshape(halo_masses.shape),
-        "halo_sfr": out_buffer[:, 2].reshape(halo_masses.shape),
-        "halo_xray": out_buffer[:, 3].reshape(halo_masses.shape),
+        "stellar_mass_acg": out_buffer[:, 1].reshape(halo_masses.shape),
+        "sfr_acg": out_buffer[:, 2].reshape(halo_masses.shape),
+        "xray_luminosity": out_buffer[:, 3].reshape(halo_masses.shape),
         "n_ion": out_buffer[:, 4].reshape(halo_masses.shape),
-        "halo_wsfr": out_buffer[:, 5].reshape(halo_masses.shape),
-        "halo_stars_mini": out_buffer[:, 6].reshape(halo_masses.shape),
-        "halo_sfr_mini": out_buffer[:, 7].reshape(halo_masses.shape),
-        "mturn_a": out_buffer[:, 8].reshape(halo_masses.shape),
-        "mturn_m": out_buffer[:, 9].reshape(halo_masses.shape),
-        "mturn_r": out_buffer[:, 10].reshape(halo_masses.shape),
-        "metallicity": out_buffer[:, 11].reshape(halo_masses.shape),
+        "fesc_weighted_sfr": out_buffer[:, 5].reshape(halo_masses.shape),
+        "stellar_mass_mcg": out_buffer[:, 6].reshape(halo_masses.shape),
+        "sfr_mcg": out_buffer[:, 7].reshape(halo_masses.shape),
+        "mturn_acg": out_buffer[:, 8].reshape(halo_masses.shape),
+        "mturn_mcg": out_buffer[:, 9].reshape(halo_masses.shape),
+        "metallicity_acg": out_buffer[:, 10].reshape(halo_masses.shape),
     }
 
 
-@init_sigma_table
+@init_c_state(sigma=True)
 def return_uhmf_value(
     *,
     inputs: InputParameters,
@@ -985,7 +1331,7 @@ def return_uhmf_value(
     )
 
 
-@init_sigma_table
+@init_c_state(sigma=True)
 def return_chmf_value(
     *,
     inputs: InputParameters,
@@ -1019,3 +1365,85 @@ def return_chmf_value(
         sigma[None, :, None],
         inputs.matter_options.cdict["HMF"],
     )
+
+
+def _get_log10mturns_helper(
+    *,
+    inputs: InputParameters,
+    redshifts: Sequence[float],
+    lightcone: LightCone | None = None,
+    global_evolution: GlobalEvolution | None = None,
+    component: Literal["both", "acg", "mcg"] = "acg",
+):
+    """
+    Get the global log10 turnover masses for ACGs and MCGs at given redshifts, given a lightcone or global evolution objects.
+
+    Parameters
+    ----------
+    inputs : InputParameters
+        The input parameters defining the simulation run.
+    redshifts : Sequence[float]
+        The redshifts at which to evaluate the turnover masses.
+    lightcone : LightCone or None, optional
+        The lightcone object to use for the computation.
+        If None, the function will consider `global_evolution` for the global turnover masses,
+        otherwise they will be extracted from the given lightcone.
+    global_evolution : GlobalEvolution or None, optional
+        The global evolution object to use for the computation.
+        If None, the function will run a global evolution to estimate the global turnover masses,
+        otherwise they will be extracted from the given global evolution.
+    component : str, optional
+        Which component's turnover mass to return. Options are "both", "acg", or "mcg".
+
+    Returns
+    -------
+    log10mturns_acg : np.ndarray
+        The log10 turnover masses for ACGs at the given redshifts.
+    log10mturns_mcg : np.ndarray or None
+        The log10 turnover masses for MCGs at the given redshifts. Will be None if `component` is "acg".
+    """
+    # We need to set from where we take the global turnover masses only if they cannot be determined deterministically (i.e. not from a simulation)
+    if (
+        component
+        in [
+            "mcg",
+            "both",
+        ]
+        or inputs.astro_options.USE_REIONIZATION_PHOTOHEATING_FEEDBACK
+    ):
+        if lightcone is not None:
+            global_quantities = lightcone.global_quantities
+        else:
+            if global_evolution is None:
+                # If both lightcone and global evolution are not provided, we run a quick global evolution simulation.
+                global_evolution = run_global_evolution(inputs=inputs)
+            global_quantities = global_evolution.quantities
+
+    if component in ("both", "acg"):
+        # The ACG turnover mass can be set deterministically if reionization feedback is not applied,
+        # no need to take if from lightcone or global evolution in this case
+        if not inputs.astro_options.USE_REIONIZATION_PHOTOHEATING_FEEDBACK:
+            M_turn_acg = get_atomic_cooling_mass_threshold(
+                inputs=inputs, redshifts=redshifts
+            )
+            M_turn_acg = np.maximum(
+                M_turn_acg, inputs.astro_params.M_TURN_STELLAR_FEEDBACK
+            )
+            log10mturns_acg = np.log10(M_turn_acg)
+        else:
+            log10mturns_acg_global = global_quantities["log10_mturn_acg"]
+            log10mturns_acg = np.interp(
+                redshifts, inputs.node_redshifts[::-1], log10mturns_acg_global[::-1]
+            )
+    else:
+        log10mturns_acg = np.zeros_like(redshifts)
+
+    if component in ("both", "mcg"):
+        log10mturns_mcg_global = global_quantities["log10_mturn_mcg"]
+        log10mturns_mcg = np.interp(
+            redshifts, inputs.node_redshifts[::-1], log10mturns_mcg_global[::-1]
+        )
+    else:
+        log10mturns_mcg = np.zeros_like(redshifts)
+
+    return log10mturns_acg, log10mturns_mcg

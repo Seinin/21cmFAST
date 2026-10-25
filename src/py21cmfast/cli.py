@@ -1,6 +1,7 @@
 """Module that contains the command line app."""
 
 import logging
+import sys
 import uuid
 import warnings
 from dataclasses import dataclass, field, fields
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import attrs
+import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 from cyclopts import App, Group, Parameter
@@ -26,10 +28,17 @@ from . import __version__, plotting
 from ._templates import TOMLMode, list_templates, write_template
 from .drivers import coeval as cvlmodule
 from .drivers.coeval import generate_coeval
+from .drivers.global_evolution import run_global_evolution
 from .drivers.lightcone import run_lightcone
 from .drivers.single_field import compute_initial_conditions
 from .input_serialization import convert_inputs_to_dict
 from .io.caching import CacheConfig, OutputCache, RunCache
+from .io.h5 import load_high_level_simulation
+from .io.migrate import (
+    describe_format_changes,
+    migrate_cache,
+    migrate_high_level_file,
+)
 from .lightconers import RectilinearLightconer
 from .wrapper.inputs import (
     AstroOptions,
@@ -176,19 +185,19 @@ class Parameters:
     """A trimmed-down version of InputParameters with all defaults of None."""
 
     simulation_options: Annotated[
-        _SimulationOptions, Parameter(name="*", group="SimulationOptions")
+        _SimulationOptions, Parameter(name="*", group="SimulationOptions", show=False)
     ] = _SimulationOptions()
     astro_options: Annotated[
-        _AstroOptions, Parameter(name="*", group="AstroOptions")
+        _AstroOptions, Parameter(name="*", group="AstroOptions", show=False)
     ] = _AstroOptions()
-    astro_params: Annotated[_AstroParams, Parameter(name="*", group="AstroParams")] = (
-        _AstroParams()
-    )
-    cosmo_params: Annotated[_CosmoParams, Parameter(name="*", group="CosmoParams")] = (
-        _CosmoParams()
-    )
+    astro_params: Annotated[
+        _AstroParams, Parameter(name="*", group="AstroParams", show=False)
+    ] = _AstroParams()
+    cosmo_params: Annotated[
+        _CosmoParams, Parameter(name="*", group="CosmoParams", show=False)
+    ] = _CosmoParams()
     matter_options: Annotated[
-        _MatterOptions, Parameter(name="*", group="MatterOptions")
+        _MatterOptions, Parameter(name="*", group="MatterOptions", show=False)
     ] = _MatterOptions()
 
 
@@ -252,6 +261,10 @@ def pretty_print_inputs(
         yield description + "\n"
 
         for structname, params in inputs_dct.items():
+            if structname == "CosmoTables":
+                # grrr cosmo tables being annoying again!
+                continue
+
             if params:
                 yield Rule(f"[bold purple]{structname}")
 
@@ -295,15 +308,80 @@ def cfg_show(
     )
 
 
+@Parameter(name="nodez", group="Node Redshifts")
+@dataclass(kw_only=True, frozen=True)
+class NodeRedshiftParameters:
+    """Parameters for setting the node redshifts of the simulation."""
+
+    min: float | None = None
+    """The minimum node redshift. If not provided, and redshift
+        evolution is required by the input parameters, the default minimum redshift of
+        5.5 is used."""
+
+    max: float | None = None
+    """The maximum node redshift. If not provided, the `Z_HEAT_MAX`
+        parameter of the input parameters is used."""
+
+    step: float | None = None
+    """The step size (or step factor for logspace) of the node redshifts. If not provided,
+        the default step size of 0.1 for linear spacing or `ZPRIME_STEP_FACTOR` if
+        logspace is used."""
+
+    n: int | None = None
+    """The number of node redshifts. If provided, this overrides `step` and sets the
+        step size such that `n` redshifts are included between `min` and `max`."""
+
+    spacing: Literal["logspace", "linear"] = "logspace"
+    """The function to use for spacing the node redshifts."""
+
+    def update_inputs(
+        self, inputs: InputParameters, force: bool = False
+    ) -> InputParameters:
+        """Return a copy of the input parameters with updated node redshifts."""
+        anything_set = any(
+            [
+                self.min is not None,
+                self.max is not None,
+                self.step is not None,
+                self.n is not None,
+            ]
+        )
+
+        if not force and not inputs.evolution_required and not anything_set:
+            return inputs
+
+        # User explicitly set node-z parameters, or force=True requested defaults.
+        _zmin = self.min if self.min is not None else 5.5
+        if self.spacing == "logspace":
+            return inputs.with_logspaced_redshifts(
+                zmin=_zmin,
+                zmax=self.max,
+                step=self.step if self.n is None else None,
+                nz=self.n,
+            )
+
+        step = 0.1 if self.step is None and self.n is None else self.step
+        return inputs.with_linear_redshifts(
+            zmin=_zmin,
+            zmax=self.max,
+            step=step if self.n is None else None,
+            nz=self.n,
+        )
+
+
 @cfg.command(name="create")
 def template_create(
     out: Annotated[
         cyctp.TomlPath,
         Parameter(validator=(vld.Path(file_okay=False, dir_okay=False, ext=("toml",)))),
     ],
+    nodez_params: NodeRedshiftParameters | None = None,
     param_selection: ParameterSelection = ParameterSelection(),
     user_params: Parameters = Parameters(),
     mode: TOMLMode = "full",
+    random_seed: Annotated[
+        int | None, Parameter(name=["--random-seed", "--seed"])
+    ] = None,
 ):
     """Create a new full simulation parameter template.
 
@@ -311,8 +389,30 @@ def template_create(
     To create it, use a base template (either via --param-file or --template) and
     optionally override any particular simulation parameters. To see the available
     simulation parameters and how to specify them, use `21cmfast run params --help`.
+
+    Node redshifts can be embedded in the template by providing one or more of
+    ``--nodez.min``, ``--nodez.max``, ``--nodez.step``, or ``--nodez.n``.
+    The spacing function is controlled by ``--nodez.spacing`` (``logspace`` or ``linear``).
+    A random seed can also be embedded with ``--random-seed``.
+
+    Parameters
+    ----------
+    out
+        The path at which to save the template file.
+    mode
+        The mode in which to write the template file. This controls which parameters are
+        included in the template file.
+    random_seed
+        An optional random seed to include in the template file.
     """
     inputs, _ = _get_inputs(param_selection, user_params)
+
+    if random_seed is not None:
+        inputs = inputs.clone(random_seed=random_seed)
+
+    if nodez_params is not None:
+        inputs = nodez_params.update_inputs(inputs)
+
     if not out.parent.exists():
         out.parent.mkdir(exist_ok=True, parents=True)
 
@@ -329,8 +429,9 @@ def template_create(
 def _run_setup(
     options: RunParams,
     params: Parameters,
-    zmin: float | None = None,
+    nodez_params: NodeRedshiftParameters | None = None,
     force_nodez: bool = False,
+    allow_write: bool = True,
 ) -> InputParameters:
     print_banner()
 
@@ -344,9 +445,9 @@ def _run_setup(
     logger.setLevel(options.verbosity)
 
     inputs, modified = _get_inputs(options, params)
-
-    if zmin is not None and (inputs.evolution_required or force_nodez):
-        inputs = inputs.with_logspaced_redshifts(zmin=zmin)
+    if nodez_params is not None or force_nodez:
+        _nodez = nodez_params if nodez_params is not None else NodeRedshiftParameters()
+        inputs = _nodez.update_inputs(inputs, force=force_nodez)
 
     if (
         modified
@@ -363,10 +464,11 @@ def _run_setup(
         else:
             config_file = options.cachedir / f"config-{uuid.uuid4().hex[:6]}.toml"
 
-        write_template(inputs, config_file)
-        cns.print(
-            f":duck: [spring_green3]Wrote full configuration to [purple]{config_file}"
-        )
+        if allow_write:
+            write_template(inputs, config_file)
+            cns.print(
+                f":duck: [spring_green3]Wrote full configuration to [purple]{config_file}"
+            )
         name = config_file.name
     else:
         name = " + ".join(cfg.name for cfg in options.param_selection.param_file)
@@ -384,7 +486,23 @@ def _run_setup(
 
 
 @run.command
-def params(params: Parameters = Parameters()):
+def params(
+    simulation_options: Annotated[
+        _SimulationOptions, Parameter(name="*", group="SimulationOptions")
+    ] = _SimulationOptions(),
+    astro_options: Annotated[
+        _AstroOptions, Parameter(name="*", group="AstroOptions")
+    ] = _AstroOptions(),
+    astro_params: Annotated[_AstroParams, Parameter(name="*", group="AstroParams")] = (
+        _AstroParams()
+    ),
+    cosmo_params: Annotated[_CosmoParams, Parameter(name="*", group="CosmoParams")] = (
+        _CosmoParams()
+    ),
+    matter_options: Annotated[
+        _MatterOptions, Parameter(name="*", group="MatterOptions")
+    ] = _MatterOptions(),
+):
     """Show the current simulation parameters."""
     cns.print("Usage: 21cmfast run params --help")
 
@@ -393,9 +511,7 @@ def params(params: Parameters = Parameters()):
 def ics(
     options: RunParams = RunParams(),
     params: Annotated[Parameters, Parameter(show=False, name="*")] = Parameters(),
-    min_evolved_redshift: Annotated[
-        float, Parameter(name=("--zmin-evolution", "--zmin"))
-    ] = 5.5,
+    nodez_params: NodeRedshiftParameters | None = None,
 ):
     """Run a single iteration of 21cmFAST init, saving results to file.
 
@@ -406,12 +522,10 @@ def ics(
 
     Parameters
     ----------
-    min_evolved_redshift
-        The minimum redshift down to which to evolve the simulation. For some simulation
-        configurations, this is not used at all, while for others it will subtly change
-        the evolution.
+    nodez_params
+        Parameters for setting the redshifts at which to evolve the simulation.
     """
-    inputs = _run_setup(options, params, zmin=min_evolved_redshift)
+    inputs = _run_setup(options, params, nodez_params=nodez_params)
     cache = OutputCache(options.cachedir)
     rc = RunCache.from_inputs(inputs=inputs, cache=cache)
 
@@ -447,9 +561,9 @@ def coeval(
     save_all_redshifts: Annotated[
         bool, Parameter(name=("--save-all-redshifts", "-a", "--all"))
     ] = False,
-    min_evolved_redshift: Annotated[
-        float, Parameter(name=("--zmin-evolution", "--zmin"))
-    ] = 5.5,
+    nodez_params: NodeRedshiftParameters | None = None,
+    plot: bool = False,
+    show: bool | None = None,
 ):
     """Generate coeval cubes at given redshifts.
 
@@ -468,13 +582,20 @@ def coeval(
     save_all_redshifts
         Whether to save all redshifts in `node_redshifts` (i.e. all those
         in the evolution of the simulation), or only those in the redshifts given.
+    plot
+        Whether to write a simple summary plot alongside each saved coeval box.
+    show
+        Whether to open the summary plot in an interactive window. By default,
+        shown only if you're at a terminal with a GUI matplotlib backend -- never
+        in a batch job or a pipeline, where it would block the run.
     min_evolved_redshift
         The minimum redshift down to which to evolve the simulation. For some simulation
         configurations, this is not used at all, while for others it will subtly change
         the evolution.
     """
-    inputs = _run_setup(options, params, zmin=min_evolved_redshift)
+    inputs = _run_setup(options, params, nodez_params=nodez_params)
 
+    outfile = None
     for coeval, in_outputs in generate_coeval(
         out_redshifts=redshifts,
         inputs=inputs,
@@ -494,6 +615,13 @@ def coeval(
             f"[spring_green3]:duck: Saved z={coeval.redshift:.2f} coeval box to [purple]{outfile}."
         )
 
+        _make_summary_plot(
+            coeval, _summary_plot_path(outfile) if plot else None, show=show
+        )
+
+    if not plot and outfile is not None:
+        _plot_hint(outfile)
+
 
 @run.command()
 def lightcone(
@@ -507,9 +635,9 @@ def lightcone(
     lightcone_quantities: Annotated[tuple[str], Parameter(alias=("--lq",))] = (
         "brightness_temp",
     ),
-    min_evolved_redshift: Annotated[
-        float, Parameter(name=("--zmin-evolution", "--zmin"))
-    ] = 5.5,
+    nodez_params: NodeRedshiftParameters | None = None,
+    plot: bool = False,
+    show: bool | None = None,
 ):
     """Generate a lightcone between given redshifts.
 
@@ -526,15 +654,17 @@ def lightcone(
         The filename to which to save the lightcone data.
     lightcone_quantities
         Computed fields to generate lightcones for.
-    min_evolved_redshift
-        The minimum redshift down to which to evolve the simulation. For some simulation
-        configurations, this is not used at all, while for others it will subtly change
-        the evolution.
+    plot
+        Whether to write a simple summary plot alongside the saved lightcone.
+    show
+        Whether to open the summary plot in an interactive window. By default,
+        shown only if you're at a terminal with a GUI matplotlib backend -- never
+        in a batch job or a pipeline, where it would block the run.
     """
     if not out.parent.exists():
         out.parent.mkdir(parents=True, exist_ok=True)
 
-    inputs = _run_setup(options, params, min_evolved_redshift, force_nodez=True)
+    inputs = _run_setup(options, params, nodez_params=nodez_params, force_nodez=True)
 
     # For now, always use the old default lightconing algorithm
     lcn = RectilinearLightconer.between_redshifts(
@@ -559,6 +689,345 @@ def lightcone(
     lc.save(out)
 
     cns.print(f"[spring_green3]:duck: Saved Lightcone to {out}.")
+
+    _make_summary_plot(lc, _summary_plot_path(out) if plot else None, show=show)
+
+    if not plot:
+        _plot_hint(out)
+
+
+@run.command(name="global")
+def global_evolution(
+    source_model: Literal["E-INTEGRAL", "CONST-ION-EFF", "L-INTEGRAL"] | None = None,
+    options: RunParams = RunParams(
+        # Use a default that runs without warnings.
+        param_selection=ParameterSelection(template=["EOS21"])
+    ),
+    params: Annotated[Parameters, Parameter(show=False, name="*")] = Parameters(),
+    min_evolved_redshift: Annotated[
+        float, Parameter(name=("--zmin-evolution", "--zmin"))
+    ] = 5.5,
+    out: Annotated[
+        Path,
+        Parameter(validator=(vld.Path(dir_okay=False, file_okay=False, ext=("h5",)),)),
+    ] = Path("global-evolution.h5"),
+    plot: bool = False,
+    show: bool | None = None,
+):
+    """Generate the global evolution between given redshifts.
+
+    To specify simulation parameters, use a base template (either via --param-file or
+    --template) and optionally override any particular simulation parameters. To see the
+    available simulation parameters and how to specify them, use
+    `21cmfast run params --help`.
+
+    Parameters
+    ----------
+    zmin
+        The minimum redshift down to which to generate the global evolution.
+    out
+        The filename to which to save the global evolution data.
+    plot
+        Whether to write a simple summary plot alongside the saved data.
+    show
+        Whether to open the summary plot in an interactive window. By default,
+        shown only if you're at a terminal with a GUI matplotlib backend -- never
+        in a batch job or a pipeline, where it would block the run.
+    """
+    if not out.parent.exists():
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+    inputs = _run_setup(
+        options=options,
+        params=params,
+        nodez_params=NodeRedshiftParameters(min=min_evolved_redshift),
+        force_nodez=True,
+    )
+
+    if source_model is None and inputs.matter_options.SOURCE_MODEL not in [
+        "E-INTEGRAL",
+        "CONST-ION-EFF",
+        "L-INTEGRAL",
+    ]:
+        cns.print(
+            "[red]:warning: No source model specified, and the SOURCE_MODEL in the inputs is not a valid option for global evolution."
+        )
+        return
+
+    lc = run_global_evolution(
+        inputs=inputs,
+        source_model=source_model,
+        progressbar=options.progress,
+    )
+
+    lc.save(out)
+
+    cns.print(f"[spring_green3]:duck: Saved Global Evolution to {out}.")
+
+    _make_summary_plot(lc, _summary_plot_path(out) if plot else None, show=show)
+
+    if not plot:
+        _plot_hint(out)
+
+
+def _can_show_plots() -> bool:
+    """Whether it makes sense to pop a plot up in a window right now.
+
+    ``plt.show()`` *blocks* until the window is closed, so showing a plot in a
+    batch job (or a pipeline, or CI) would hang the run -- holding the whole
+    simulation in memory -- until something killed it. And with a non-GUI
+    backend it can't show anything anyway, it just warns. So we only show when
+    we're plausibly sitting in front of a terminal with a GUI available.
+    """
+    if not sys.stdout.isatty():
+        return False
+
+    # Non-GUI backends ("agg", "pdf", "svg", the notebook-inline one, ...) can't
+    # open a window; asking them to just produces a warning. Ask matplotlib which
+    # GUI framework the current backend drives -- None means there isn't one.
+    # (We resolve the backend rather than matching it against the list of
+    # *builtin* interactive backends, so that third-party and "module://"
+    # backends are classified correctly too.)
+    backend = matplotlib.get_backend()
+    try:
+        from matplotlib.backends import backend_registry
+
+        _, gui_framework = backend_registry.resolve_backend(backend)
+    except (ImportError, AttributeError):  # pragma: no cover - matplotlib < 3.9
+        gui_framework = (
+            backend
+            if backend.lower() in {b.lower() for b in matplotlib.rcsetup.interactive_bk}
+            else None
+        )
+
+    logger.debug(f"Backend {backend!r} -> GUI framework {gui_framework!r}")
+    return gui_framework is not None
+
+
+def _as_url(path: Path) -> str:
+    """Render a path as a file:// URL, which most terminals make clickable."""
+    return path.resolve().as_uri()
+
+
+def _make_summary_plot(obj, out: Path | None = None, show: bool | None = None):
+    """Make a default summary plot of ``obj``, writing it to ``out`` and/or showing it.
+
+    ``show=None`` (the default) means "show it if we can" -- see
+    :func:`_can_show_plots`. Does nothing at all if neither is wanted.
+    """
+    if show is None:
+        show = _can_show_plots()
+
+    if out is None and not show:
+        return
+
+    fig, _ = plotting.summary_plot(obj)
+
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out, bbox_inches="tight", dpi=150)
+        cns.print(
+            f"[spring_green3]:duck: Saved summary plot to [link={_as_url(out)}]"
+            f"[purple]{out}[/purple][/link]"
+        )
+
+    if show:
+        plt.show()
+
+    plt.close(fig)
+
+
+def _summary_plot_path(datafile: Path) -> Path:
+    """Get the default path of the summary plot associated with a data file."""
+    return datafile.with_name(f"{datafile.stem}_summary.png")
+
+
+def _plot_hint(datafile: Path):
+    """Tell the user how to make plots of a file they just created."""
+    cns.print(
+        f"[cyan]:bar_chart: Use [bold]21cmfast plot {datafile}[/bold] to get "
+        "summary plots of this simulation!"
+    )
+
+
+@app.command(name="plot")
+def plot_output(
+    filename: cyctp.ExistingFile,
+    out: Annotated[Path | None, Parameter(name=("--out", "-o"))] = None,
+    show: bool | None = None,
+):
+    """Make a default summary plot of a saved 21cmFAST simulation output.
+
+    The kind of plot produced depends on the kind of file given: a coeval box
+    produces slices through the box, a lightcone produces a lightcone slice along
+    with the global evolution, and a global evolution file produces the global
+    signal, ionization and temperature histories.
+
+    Parameters
+    ----------
+    filename
+        The path to a saved coeval, lightcone or global-evolution file.
+    out
+        Where to write the plot. By default, written alongside `filename` with a
+        "_summary.png" suffix.
+    show
+        Whether to open the plot in an interactive window. By default, shown only
+        if you're at a terminal with a GUI matplotlib backend.
+    """
+    obj = load_high_level_simulation(filename)
+
+    if out is None:
+        out = _summary_plot_path(Path(filename))
+
+    _make_summary_plot(obj, out, show=show)
+
+
+_MIGRATION_STYLES = {
+    "migrated": "spring_green3",
+    "up-to-date": "cyan",
+    "exists": "yellow",
+    "skipped": "grey50",
+    "unconvertible": "orange1",
+    "failed": "red",
+}
+
+
+@app.command(name="migrate")
+def migrate(
+    source: Path | None = None,
+    destination: Annotated[Path | None, Parameter(name=("--out", "-o"))] = None,
+    kind: Annotated[list[str] | None, Parameter(consume_multiple=True)] = None,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    safe: bool = True,
+    explain: bool = False,
+    verbose: Annotated[bool, Parameter(name=("--verbose", "-v"))] = False,
+):
+    """Migrate outputs written by an older version of 21cmFAST to the current version.
+
+    If SOURCE is a directory, it is treated as a cache of boxes (written by the
+    simulation drivers): every file in it is converted to the current format and
+    written into the cache at --out (by default, SOURCE itself) at the location the
+    current version expects, so that simulations can find and re-use them. If
+    SOURCE is a saved coeval, lightcone or global-evolution file, it is converted to
+    the current format and written to --out (by default, alongside SOURCE with a
+    "-migrated" suffix). Original files are never removed.
+
+    Note that migrating a box only changes its format, not its contents: boxes that
+    depend on physics that has changed since they were written are not the same as
+    what this version would compute.
+
+    Parameters
+    ----------
+    source
+        A cache directory, or a saved coeval/lightcone/global-evolution file.
+    destination
+        Where to write the migrated outputs.
+    kind
+        Only migrate cache files of these kinds of box (e.g. InitialConditions).
+    overwrite
+        Overwrite existing files at the destination.
+    dry_run
+        Only report what would be done, without writing anything.
+    safe
+        Fail to migrate files with unknown input parameters.
+    explain
+        Print the changes to the file format since the oldest supported version
+        and exit.
+    verbose
+        Print the result for every file, rather than a summary.
+    """
+    if explain:
+        cns.print(Rule("Changes to the file format of 21cmFAST", characters="="))
+        cns.print(describe_format_changes(), highlight=False, markup=False)
+        return
+
+    if source is None:
+        raise ValueError("Provide a SOURCE to migrate (or use --explain).")
+
+    if source.is_dir():
+        results = migrate_cache(
+            source,
+            destination,
+            kinds=kind,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            safe=safe,
+        )
+    elif source.is_file():
+        if dry_run:
+            raise ValueError("--dry-run is only supported for cache directories.")
+        destination = destination or source.with_name(f"{source.stem}-migrated.h5")
+        results = [
+            migrate_high_level_file(source, destination, overwrite=overwrite, safe=safe)
+        ]
+    else:
+        raise FileNotFoundError(f"{source} does not exist.")
+
+    _print_migration_results(
+        results,
+        verbose=verbose or source.is_file(),
+        source_root=source if source.is_dir() else source.parent,
+        dest_root=(destination or source) if source.is_dir() else None,
+    )
+    if dry_run:
+        cns.print("[yellow]This was a dry run: nothing was written.")
+
+
+def _relative(path: Path | None, root: Path | None) -> str:
+    if path is None:
+        return ""
+    if root is not None and path.is_relative_to(root):
+        return str(path.relative_to(root))
+    return str(path)
+
+
+def _print_migration_results(
+    results, verbose: bool, source_root: Path, dest_root: Path | None
+):
+    """Print a summary of the results of a migration."""
+    table = Table(box=box.SIMPLE)
+    for col in ("File", "Version", "Kind", "Status", "Details"):
+        table.add_column(col)
+
+    counts = {}
+    for res in results:
+        counts[res.status] = counts.get(res.status, 0) + 1
+        if not verbose and res.status in ("skipped", "up-to-date"):
+            continue
+        style = _MIGRATION_STYLES[res.status]
+        details = "\n".join(
+            x
+            for x in (
+                (
+                    f"-> {_relative(res.destination, dest_root)}"
+                    if res.status == "migrated"
+                    else ""
+                ),
+                res.message,
+                *res.warnings,
+            )
+            if x
+        )
+        table.add_row(
+            _relative(res.source, source_root),
+            res.version or "",
+            res.kind or "",
+            f"[{style}]{res.status}",
+            Text(details),
+        )
+
+    if table.rows:
+        cns.print(table)
+    cns.print(
+        "Summary: "
+        + ", ".join(
+            f"[{_MIGRATION_STYLES[k]}]{v} {k}[/{_MIGRATION_STYLES[k]}]"
+            for k, v in counts.items()
+        )
+        if counts
+        else "No files found to migrate."
+    )
 
 
 @dev.command(name="feature")
@@ -716,21 +1185,20 @@ def pr_feature(
     start = 0
     cns.print(ncells)
     while start + ncells <= lc_new.shape[-1]:
-        # Note that earlier versions of powerbox would only return (p,k) but newer
-        # versions always return (p,k,var,nsamples) even if the latter are None.
-        # So we need to slice the output to get just (p,k) for compatibility with both versions.
-        pd, k = powerbox.get_power(
+        default_result = powerbox.get_power(
             lc_default.lightcones["brightness_temp"][:, :, start : start + ncells],
             (*lc_default.lightcone_dimensions[:2], chunk_size),
             bins_upto_boxlen=True,
-        )[:2]
+        )
+        pd, k = default_result.power, default_result.bin_avg
         p_default.append(pd)
 
-        pn, k = powerbox.get_power(
+        new_result = powerbox.get_power(
             lc_new.lightcones["brightness_temp"][:, :, start : start + ncells],
             (*lc_new.lightcone_dimensions[:2], chunk_size),
             bins_upto_boxlen=True,
-        )[:2]
+        )
+        pn, k = new_result.power, new_result.bin_avg
         p_new.append(pn)
         z.append(lc_new.lightcone_redshifts[start])
 
@@ -769,11 +1237,18 @@ def predict_struct_size(
     user_params: Parameters = Parameters(),
     unit: Literal["b", "kb", "mb", "gb"] | None = None,
     cache_config: Literal["on", "off", "noloop", "last_step_only"] = "on",
+    nodez_params: NodeRedshiftParameters = NodeRedshiftParameters(),
 ):
     """Compute the required storage per output kind for given inputs."""
     from .management import get_expected_sizes
 
-    inputs, _ = _get_inputs(param_selection, user_params)
+    inputs = _run_setup(
+        options=RunParams(param_selection=param_selection),
+        params=user_params,
+        nodez_params=nodez_params,
+        force_nodez=True,
+        allow_write=False,
+    )
     sizes = get_expected_sizes(
         inputs, cache_config=getattr(CacheConfig, cache_config)()
     )
@@ -805,17 +1280,20 @@ def predict_struct_size(
 def predict_storage_size(
     param_selection: ParameterSelection = ParameterSelection(),
     user_params: Parameters = Parameters(),
-    min_evolved_redshift: Annotated[
-        float, Parameter(name=("--zmin-evolution", "--zmin"))
-    ] = 5.5,
+    nodez_params: NodeRedshiftParameters = NodeRedshiftParameters(),
     unit: Literal["b", "kb", "mb", "gb"] | None = None,
     cache_config: Literal["on", "off", "noloop", "last_step_only"] = "on",
 ):
     """Compute the required storage for an entire run."""
     from .management import get_total_storage_size
 
-    inputs, _ = _get_inputs(param_selection, user_params)
-    inputs = inputs.with_logspaced_redshifts(zmin=min_evolved_redshift)
+    inputs = _run_setup(
+        options=RunParams(param_selection=param_selection),
+        params=user_params,
+        nodez_params=nodez_params,
+        force_nodez=True,
+        allow_write=False,
+    )
 
     sizes = get_total_storage_size(
         inputs, cache_config=getattr(CacheConfig, cache_config)()

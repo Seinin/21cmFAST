@@ -60,6 +60,30 @@
 #define SHETH_p (0.175)  // Sheth and Tormen p parameter (from Jenkins et al. 2001)
 #define SHETH_A (0.353)  // Sheth and Tormen A parameter (from Jenkins et al. 2001)
 
+// Reed 2007 (arXiv:0607150) parameters
+#define REED07_A (0.3222)
+#define REED07_p (0.3)
+#define REED07_a (0.764)
+#define REED07_c (1.08)
+#define REED07_G1_CENTER (0.4)
+#define REED07_G1_WIDTH (0.6)
+#define REED07_G2_CENTER (0.75)
+#define REED07_G2_WIDTH (0.2)
+
+// Yung et al. 2024 (arXiv:2304.04348) parameters for physical units (Msun, Mpc^-3 dex^-1)
+#define YUNG24_A_0 (0.13765772)
+#define YUNG24_A_1 (-0.01003821)
+#define YUNG24_A_2 (0.00102964)
+#define YUNG24_a_0 (1.06641384)
+#define YUNG24_a_1 (0.02475576)
+#define YUNG24_a_2 (-0.00283342)
+#define YUNG24_b_0 (4.86693806)
+#define YUNG24_b_1 (0.09212356)
+#define YUNG24_b_2 (-0.01426283)
+#define YUNG24_c_0 (1.19837952)
+#define YUNG24_c_1 (-0.00142967)
+#define YUNG24_c_2 (-0.00033074)
+
 // Gauss-Legendre integration constants
 #define NGL_INT 100  // 100
 // These arrays hold the points and weights for the Gauss-Legendre integration routine
@@ -107,10 +131,8 @@ struct parameters_gsl_MF_integrals {
     double Mturn_upper;
 
     // X-ray additions
-    double l_x_norm;
-    double l_x_norm_mini;
-    double t_h;
-    double t_star;
+    double lx_over_sfr_norm;
+    double sfr_timescale;
 
     // needed for FAST_FCOLL gamma approximations
     int gamma_type;
@@ -130,10 +152,19 @@ double sheth_delc_fixed(double del, double sig) {
            (1. + JENKINS_b * pow(sig * sig / (JENKINS_a * del * del), JENKINS_c));
 }
 
+double effective_spectral_index(double lnM) {
+    double sigma, dsigmasqdm, dlnsdlnm;
+    sigma = evaluate_sigma(lnM);
+    dsigmasqdm = evaluate_dsigma_square_dm(lnM);
+    dlnsdlnm = -exp(lnM) * dsigmasqdm / (2. * sigma * sigma);
+
+    return -3. * (2. * dlnsdlnm + 1.);
+}
+
 // Get the relevant excursion set barrier density given the user-specified HMF
 double get_delta_crit(int HMF, double sigma, double growthf) {
-    if (HMF == 4) return physconst.delta_c_delos;
-    if (HMF == 1) return sheth_delc_fixed(physconst.delta_c_sph / growthf, sigma) * growthf;
+    if (HMF == HMF_DELOS) return physconst.delta_c_delos;
+    if (HMF == HMF_ST) return sheth_delc_fixed(physconst.delta_c_sph / growthf, sigma) * growthf;
 
     return physconst.delta_c_sph;
 }
@@ -161,9 +192,9 @@ double dNdlnM_Delos(double growthf, double lnM) {
     const double index_nu = 0.582;
     const double exp_factor = -0.469;
 
-    sigma = EvaluateSigma(lnM);
+    sigma = evaluate_sigma(lnM);
     sigma_inv = 1 / sigma;
-    dsigmadm = EvaluatedSigmasqdm(lnM) * (0.5 * sigma_inv);  // d(s^2)/dm z0 to dsdm
+    dsigmadm = evaluate_dsigma_square_dm(lnM) * (0.5 * sigma_inv);  // d(s^2)/dm z0 to dsdm
 
     nu = physconst.delta_c_delos * sigma_inv / growthf;
 
@@ -182,9 +213,9 @@ double dNdlnM_conditional_Delos(double growthf, double lnM, double delta_cond, d
     const double index_nu = 0.582;
     const double exp_factor = -0.469;
 
-    sigma = EvaluateSigma(lnM);
+    sigma = evaluate_sigma(lnM);
     if (sigma < sigma_cond) return 0.;
-    dsigmadm = EvaluatedSigmasqdm(lnM) * 0.5;  // d(s^2)/dm to s*dsdm
+    dsigmadm = evaluate_dsigma_square_dm(lnM) * 0.5;  // d(s^2)/dm to s*dsdm
     sigdiff_inv = sigma == sigma_cond ? 1e6 : 1 / (sigma * sigma - sigma_cond * sigma_cond);
 
     nu = (physconst.delta_c_delos - delta_cond) * sqrt(sigdiff_inv) / growthf;
@@ -238,8 +269,8 @@ double st_taylor_factor(double sig, double sig_cond, double growthf, double *zer
 double dNdM_conditional_ST(double growthf, double lnM, double delta_cond, double sigma_cond) {
     double sigma1, dsigmasqdm, Barrier, factor, sigdiff_inv, result;
     double delta_0 = delta_cond / growthf;
-    sigma1 = EvaluateSigma(lnM);
-    dsigmasqdm = EvaluatedSigmasqdm(lnM);
+    sigma1 = evaluate_sigma(lnM);
+    dsigmasqdm = evaluate_dsigma_square_dm(lnM);
     if (sigma1 < sigma_cond) return 0.;
 
     factor = st_taylor_factor(sigma1, sigma_cond, growthf, &Barrier) - delta_0;
@@ -268,8 +299,8 @@ double dNdM_conditional_ST(double growthf, double lnM, double delta_cond, double
  */
 double dNdlnM_st(double growthf, double lnM) {
     double sigma, dsigmadm, nuhat;
-    sigma = EvaluateSigma(lnM);
-    dsigmadm = EvaluatedSigmasqdm(lnM);
+    sigma = evaluate_sigma(lnM);
+    dsigmadm = evaluate_dsigma_square_dm(lnM);
 
     sigma = sigma * growthf;
     dsigmadm = dsigmadm * (growthf * growthf / (2. * sigma));
@@ -285,8 +316,8 @@ double dNdlnM_st(double growthf, double lnM) {
 double dNdM_conditional_EPS(double growthf, double lnM, double delta_cond, double sigma_cond) {
     double sigma1, dsigmasqdm, sigdiff_inv, del;
 
-    sigma1 = EvaluateSigma(lnM);
-    dsigmasqdm = EvaluatedSigmasqdm(lnM);
+    sigma1 = evaluate_sigma(lnM);
+    dsigmasqdm = evaluate_dsigma_square_dm(lnM);
 
     // limit setting
     if (sigma1 < sigma_cond) return 0.;
@@ -313,8 +344,8 @@ double dNdM_conditional_EPS(double growthf, double lnM, double delta_cond, doubl
 double dNdlnM_PS(double growthf, double lnM) {
     double sigma, dsigmadm;
 
-    sigma = EvaluateSigma(lnM);
-    dsigmadm = EvaluatedSigmasqdm(lnM);
+    sigma = evaluate_sigma(lnM);
+    dsigmadm = evaluate_dsigma_square_dm(lnM);
 
     sigma = sigma * growthf;
     dsigmadm = dsigmadm * (growthf * growthf / (2. * sigma));
@@ -338,8 +369,8 @@ double dNdlnM_PS(double growthf, double lnM) {
 double dNdlnM_WatsonFOF(double growthf, double lnM) {
     double sigma, dsigmadm, f_sigma;
 
-    sigma = EvaluateSigma(lnM);
-    dsigmadm = EvaluatedSigmasqdm(lnM);
+    sigma = evaluate_sigma(lnM);
+    dsigmadm = evaluate_dsigma_square_dm(lnM);
 
     sigma = sigma * growthf;
     dsigmadm = dsigmadm * (growthf * growthf / (2. * sigma));
@@ -365,8 +396,8 @@ double dNdlnM_WatsonFOF(double growthf, double lnM) {
 double dNdlnM_WatsonFOF_z(double z, double growthf, double lnM) {
     double sigma, dsigmadm, A_z, alpha_z, beta_z, Omega_m_z, f_sigma;
 
-    sigma = EvaluateSigma(lnM);
-    dsigmadm = EvaluatedSigmasqdm(lnM);
+    sigma = evaluate_sigma(lnM);
+    dsigmadm = evaluate_dsigma_square_dm(lnM);
 
     sigma = sigma * growthf;
     dsigmadm = dsigmadm * (growthf * growthf / (2. * sigma));
@@ -384,9 +415,50 @@ double dNdlnM_WatsonFOF_z(double z, double growthf, double lnM) {
     return -(dsigmadm / sigma) * f_sigma;
 }
 
+// Reed et al. 2007 halo mass function fit (arXiv:0607150)
+double dNdlnM_Reed07(double growthf, double lnM) {
+    double sigma, sigma_z, dsigmadm, neff, nu, lnsigma, G_1, G_2, f_sigma, a_prefac;
+
+    sigma = evaluate_sigma(lnM);
+    dsigmadm = evaluate_dsigma_square_dm(lnM);
+    sigma_z = sigma * growthf;
+    dsigmadm = dsigmadm * (growthf * growthf / (2. * sigma_z));
+    neff = effective_spectral_index(lnM);
+    nu = physconst.delta_c_sph / sigma_z;
+    lnsigma = -log(sigma_z);
+    G_1 = exp(-pow(lnsigma - REED07_G1_CENTER, 2) / (2. * REED07_G1_WIDTH * REED07_G1_WIDTH));
+    G_2 = exp(-pow(lnsigma - REED07_G2_CENTER, 2) / (2. * REED07_G2_WIDTH * REED07_G2_WIDTH));
+    a_prefac = REED07_a / REED07_c;
+
+    f_sigma = REED07_A * sqrt(2. * a_prefac / M_PI) *
+              (1. + pow(1. / (a_prefac * nu * nu), REED07_p) + 0.6 * G_1 + 0.4 * G_2) * nu *
+              exp(-REED07_c * a_prefac * nu * nu / 2. - 0.03 * pow(nu, 0.6) / pow(neff + 3., 2));
+
+    return -(dsigmadm / sigma_z) * f_sigma;
+}
+
+// Yung et al. 2024 halo mass function fit (arXiv:2304.04348)
+double dNdlnM_Yung24(double z, double growthf, double lnM) {
+    double sigma, sigma_z, dsigmadm, A_z, a_z, b_z, c_z, f_sigma;
+
+    sigma = evaluate_sigma(lnM);
+    dsigmadm = evaluate_dsigma_square_dm(lnM);
+    sigma_z = sigma * growthf;
+    dsigmadm = dsigmadm * (growthf * growthf / (2. * sigma_z));
+
+    A_z = YUNG24_A_0 + YUNG24_A_1 * z + YUNG24_A_2 * z * z;
+    a_z = YUNG24_a_0 + YUNG24_a_1 * z + YUNG24_a_2 * z * z;
+    b_z = YUNG24_b_0 + YUNG24_b_1 * z + YUNG24_b_2 * z * z;
+    c_z = YUNG24_c_0 + YUNG24_c_1 * z + YUNG24_c_2 * z * z;
+
+    f_sigma = A_z * (pow(sigma_z / b_z, -a_z) + 1.) * exp(-c_z / (sigma_z * sigma_z));
+
+    return -(dsigmadm / sigma_z) * f_sigma;
+}
+
 // Halo property helper functions for HMF integrals
 // scaling relation for M_halo --> n_ion used in integrands
-double nion_fraction(double lnM, void *param_struct) {
+double nion_fraction_acg(double lnM, void *param_struct) {
     struct parameters_gsl_MF_integrals p = *(struct parameters_gsl_MF_integrals *)param_struct;
     double Fstar = log_scaling_PL_limit(lnM, p.f_star_norm, p.alpha_star, 10 * M_LN10, p.Mlim_star);
     double Fesc = log_scaling_PL_limit(lnM, p.f_esc_norm, p.alpha_esc, 10 * M_LN10, p.Mlim_esc);
@@ -394,7 +466,7 @@ double nion_fraction(double lnM, void *param_struct) {
     return exp(Fstar + Fesc - p.Mturn_acg / exp(lnM) + lnM);
 }
 
-double nion_fraction_mini(double lnM, void *param_struct) {
+double nion_fraction_mcg(double lnM, void *param_struct) {
     struct parameters_gsl_MF_integrals p = *(struct parameters_gsl_MF_integrals *)param_struct;
     double Fstar = log_scaling_PL_limit(lnM, p.f_star_norm, p.alpha_star, 7 * M_LN10, p.Mlim_star);
     double Fesc = log_scaling_PL_limit(lnM, p.f_esc_norm, p.alpha_esc, 7 * M_LN10, p.Mlim_esc);
@@ -404,72 +476,59 @@ double nion_fraction_mini(double lnM, void *param_struct) {
 }
 
 // Due to the log(1+Mstar) in the metallicity, this is hard to simplify into log-space
-//   As a result this will be slower, and is currently used only for integrals in HaloBox
+//   As a result this will be slower, and is currently used only for integrals in EmissivityFields
 //   below the sampler mass.
-double xray_fraction_doublePL(double lnM, void *param_struct) {
+double xray_fraction_doublePL_acg(double lnM, void *param_struct) {
     struct parameters_gsl_MF_integrals p = *(struct parameters_gsl_MF_integrals *)param_struct;
     double M = exp(lnM);
     double Fstar =
         exp(log_scaling_PL_limit(lnM, p.f_star_norm, p.alpha_star, 10 * M_LN10, p.Mlim_star) -
             p.Mturn_acg / M + p.f_star_norm);
 
-    // using the escape fraction variables for minihalos
-    double Fstar_mini = 0.;
-    if (astro_options_global->USE_MINI_HALOS)
-        Fstar_mini =
-            exp(log_scaling_PL_limit(lnM, p.f_esc_norm, p.alpha_esc, 7 * M_LN10, p.Mlim_esc) -
-                p.Mturn_mcg / M - M / p.Mturn_upper + p.f_esc_norm);
+    double stellar_mass = M * Fstar * cosmo_params_global->OMb / cosmo_params_global->OMm;
+    double sfr = stellar_mass / (p.sfr_timescale);
 
-    double stars = M * Fstar * cosmo_params_global->OMb / cosmo_params_global->OMm;
-    double stars_mini = M * Fstar_mini * cosmo_params_global->OMb / cosmo_params_global->OMm;
-    double sfr = stars / (p.t_star * p.t_h);
-    double sfr_mini = stars_mini / (p.t_star * p.t_h);
+    double metallicity = 0.;
+    if (astro_options_global->USE_METALLICITY) {
+        get_halo_metallicity(sfr, stellar_mass, p.redshift, &metallicity);
+    }
+    double lx_over_sfr = get_lx_on_sfr(sfr, metallicity, p.lx_over_sfr_norm);
 
-    double metallicity;
-    get_halo_metallicity(sfr + sfr_mini, stars + stars_mini, p.redshift, &metallicity);
-    double l_x = get_lx_on_sfr(sfr, metallicity, p.l_x_norm);
-    double l_x_mini = 0.;
-    if (astro_options_global->USE_MINI_HALOS)
-        l_x_mini = get_lx_on_sfr(sfr_mini, metallicity, p.l_x_norm_mini);
+    return sfr * lx_over_sfr;
+}
 
-    return physconst.s_per_yr * (sfr * l_x + sfr_mini * l_x_mini);
+double xray_fraction_doublePL_mcg(double lnM, void *param_struct) {
+    struct parameters_gsl_MF_integrals p = *(struct parameters_gsl_MF_integrals *)param_struct;
+    double M = exp(lnM);
+    double Fstar =
+        exp(log_scaling_PL_limit(lnM, p.f_star_norm, p.alpha_star, 7 * M_LN10, p.Mlim_star) -
+            p.Mturn_mcg / M - M / p.Mturn_upper + p.f_star_norm);
+
+    double stellar_mass = M * Fstar * cosmo_params_global->OMb / cosmo_params_global->OMm;
+    double sfr = stellar_mass / (p.sfr_timescale);
+
+    double metallicity = 0.;
+    if (astro_options_global->USE_METALLICITY) {
+        get_halo_metallicity(sfr, stellar_mass, p.redshift, &metallicity);
+    }
+    double lx_over_sfr = get_lx_on_sfr(sfr, metallicity, p.lx_over_sfr_norm);
+
+    return sfr * lx_over_sfr;
 }
 
 double conditional_hmf(double growthf, double lnM, double delta, double sigma, int HMF) {
-    // dNdlnM = dfcoll/dM * M / M * constants
-    double result;
-    if (HMF == 0) {
-        result = dNdM_conditional_EPS(growthf, lnM, delta, sigma);
-    } else if (HMF == 1) {
-        result = dNdM_conditional_ST(growthf, lnM, delta, sigma);
-    } else if (HMF == 4) {
-        result = dNdlnM_conditional_Delos(growthf, lnM, delta, sigma);
-    } else {
-        // NOTE: Normalisation scaling is currently applied outside the integral, per condition
-        // This will be the rescaled EPS CMF,
-        result = dNdM_conditional_EPS(growthf, lnM, delta, sigma);
+    if (HMF == HMF_PS) {
+        return dNdM_conditional_EPS(growthf, lnM, delta, sigma);
     }
-    // FDM: 条件 HMF 不乘 dndm_FDM —— 与 Liu+25 (PRD 112, 103534) 源码逻辑保持一致。
-    //
-    // 【2026-09-10 回退说明】此处原为：
-    //     if (matter_options_global->FDM) { result *= dndm_FDM(exp(lnM)); }
-    // 其理由是 docs/FDM_MCG_modeling.md §3 方案 2 的物理类比——
-    //   「f_FDM 是 halo collapse 的普适抑制，不依赖环境，故条件/无条件 HMF 都应乘」
-    //   （类比：条件 ST 解析导出自无条件 ST，故 ST 参数可用于条件 HMF）。
-    // 该论证在物理上有其道理，但与 Liu 源码实现不一致，现按参考实现回退。
-    //
-    // 实测依据（docs/FDM_dndm_report.md §13）：
-    //   · 全局（无条件）路径：fork 与 Liu 严格一致（中位相对误差 3e-13），
-    //     故功率谱与无条件 HMF 的复现图必然完全相同；
-    //   · 条件路径：原始条件积分 A(fork,乘f)/B(Liu,不乘f) ≈ 0.38（差约 60%），
-    //     但经 mean-fixing 后 δ=0 处完全对齐，|δ|≤0.2 内 <4%，
-    //     仅起伏量（δ=0.5 约 11%、δ=1 约 29%）显现差异。
-    //
-    // FDM 效应在条件路径仍通过 Liu Eq.(5) 的环境调制体现：
-    //   sigma1 = sigma_CDM(m)            （dNdM_conditional_EPS 内）
-    //   sigma2 = sigma_FDM(M)            （EvaluateSigmaConditional）
-    //   分子    = delta_c - delta_FDM     （ICs 由含 T_F 的功率谱生成）
-    return result;
+    if (HMF == HMF_ST) {
+        return dNdM_conditional_ST(growthf, lnM, delta, sigma);
+    }
+    if (HMF == HMF_DELOS) {
+        return dNdlnM_conditional_Delos(growthf, lnM, delta, sigma);
+    }
+    // NOTE: Normalisation scaling is currently applied outside the integral, per condition
+    // This will be the rescaled EPS CMF,
+    return dNdM_conditional_EPS(growthf, lnM, delta, sigma);
 }
 
 double c_mf_integrand(double lnM, void *param_struct) {
@@ -482,42 +541,61 @@ double c_mf_integrand(double lnM, void *param_struct) {
     return conditional_hmf(growthf, lnM, delta, sigma2, HMF);
 }
 
-
 double c_fcoll_integrand(double lnM, void *param_struct) {
     return exp(lnM) * c_mf_integrand(lnM, param_struct);
 }
 
-double c_nion_integrand(double lnM, void *param_struct) {
-    return nion_fraction(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
+double c_nion_integrand_acg(double lnM, void *param_struct) {
+    return nion_fraction_acg(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
 }
 
-double c_nion_integrand_mini(double lnM, void *param_struct) {
-    return nion_fraction_mini(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
+double c_nion_integrand_mcg(double lnM, void *param_struct) {
+    return nion_fraction_mcg(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
 }
 
-double c_xray_integrand(double lnM, void *param_struct) {
-    return xray_fraction_doublePL(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
+double c_xray_integrand_acg(double lnM, void *param_struct) {
+    return xray_fraction_doublePL_acg(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
 }
 
-double unconditional_hmf(double growthf, double lnM, double z, int HMF) {
+double c_xray_integrand_mcg(double lnM, void *param_struct) {
+    return xray_fraction_doublePL_mcg(lnM, param_struct) * c_mf_integrand(lnM, param_struct);
+}
+
+static double unconditional_hmf_cdm(double growthf, double lnM, double z, int HMF) {
     // most of the UMFs are defined with M, but we integrate over lnM
-    // NOTE: HMF > 4 or < 0 gets caught earlier, so unless some strange change is made this is fine
-    double result;
-    if (HMF == 0) {
-        result = dNdlnM_PS(growthf, lnM);
-    } else if (HMF == 1) {
-        result = dNdlnM_st(growthf, lnM);
-    } else if (HMF == 2) {
-        result = dNdlnM_WatsonFOF(growthf, lnM);
-    } else if (HMF == 3) {
-        result = dNdlnM_WatsonFOF_z(z, growthf, lnM);
-    } else if (HMF == 4) {
-        result = dNdlnM_Delos(growthf, lnM);
+    // NOTE: HMF outside [HMF_PS, HMF_DELOS] gets caught earlier.
+    if (HMF == HMF_PS) {
+        return dNdlnM_PS(growthf, lnM);
+    }
+    if (HMF == HMF_ST) {
+        return dNdlnM_st(growthf, lnM);
+    }
+    if (HMF == HMF_WATSON) {
+        return dNdlnM_WatsonFOF(growthf, lnM);
+    }
+    if (HMF == HMF_WATSON_Z) {
+        return dNdlnM_WatsonFOF_z(z, growthf, lnM);
+    }
+    if (HMF == HMF_DELOS) {
+        return dNdlnM_Delos(growthf, lnM);
+    }
+    if (HMF == HMF_REED07) {
+        return dNdlnM_Reed07(growthf, lnM);
+    }
+    if (HMF == HMF_YUNG24) {
+        return dNdlnM_Yung24(z, growthf, lnM);
     } else {
         LOG_ERROR("Invalid HMF %d", HMF);
         Throw(ValueError);
     }
-    // FDM: apply Schive+2016 HMF suppression factor
+}
+
+/*
+ * FDM：无条件 HMF 乘 Schive+2016 的抑制因子；"挑哪个模型"仍是上游那一份分派。
+ * 条件 HMF 不乘 —— 与 Liu+25 的参考实现一致（条件路径的环境调制已由 sigma_conditional 承担）。
+ */
+double unconditional_hmf(double growthf, double lnM, double z, int HMF) {
+    double result = unconditional_hmf_cdm(growthf, lnM, z, HMF);
     if (matter_options_global->FDM) {
         result *= dndm_FDM(exp(lnM));
     }
@@ -537,17 +615,21 @@ double u_fcoll_integrand(double lnM, void *param_struct) {
     return exp(lnM) * u_mf_integrand(lnM, param_struct);
 }
 
-double u_nion_integrand(double lnM, void *param_struct) {
-    return nion_fraction(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
+double u_nion_integrand_acg(double lnM, void *param_struct) {
+    return nion_fraction_acg(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
 }
 
 // The reason this is separated from the above is the second exponent
-double u_nion_integrand_mini(double lnM, void *param_struct) {
-    return nion_fraction_mini(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
+double u_nion_integrand_mcg(double lnM, void *param_struct) {
+    return nion_fraction_mcg(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
 }
 
-double u_xray_integrand(double lnM, void *param_struct) {
-    return xray_fraction_doublePL(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
+double u_xray_integrand_acg(double lnM, void *param_struct) {
+    return xray_fraction_doublePL_acg(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
+}
+
+double u_xray_integrand_mcg(double lnM, void *param_struct) {
+    return xray_fraction_doublePL_mcg(lnM, param_struct) * u_mf_integrand(lnM, param_struct);
 }
 
 ///// INTEGRATION ROUTINES BELOW /////
@@ -586,8 +668,8 @@ double IntegratedNdM_QAG(double lnM_lo, double lnM_hi, struct parameters_gsl_MF_
                   params.alpha_star, params.Mlim_star);
         LOG_ERROR("f_escn=%.3e a_esc=%.3e Mlim_esc=%.3e", params.f_esc_norm, params.alpha_esc,
                   params.Mlim_esc);
-        LOG_ERROR("t_*=%.3e t_h=%.3e lx=%.3e lxmini %.3e", params.t_star, params.t_h,
-                  params.l_x_norm, params.l_x_norm_mini);
+        LOG_ERROR("sfr_timescale=%.3e lx_over_sfr_norm=%.3e", params.sfr_timescale,
+                  params.lx_over_sfr_norm);
         LOG_ERROR("Mturn_mcg %.3e Mturn_up %.3e gamma_type %d", params.Mturn_mcg,
                   params.Mturn_upper, params.gamma_type);
         CATCH_GSL_ERROR(status);
@@ -701,7 +783,7 @@ double MFIntegral_Approx(double lnM_lo, double lnM_hi, struct parameters_gsl_MF_
     if (abs(params.gamma_type) > 4) {
         LOG_ERROR("Approximate Fcoll only works for single power-law scaling relations");
         LOG_ERROR("These include the following General/Conditional integration functions");
-        LOG_ERROR("Nhalo, Fcoll, Nion, Nion_MINI");
+        LOG_ERROR("Nhalo, Fcoll, Nion_acg, Nion_mcg");
         LOG_ERROR("Something has gone wrong in the backend such that the 'Gamma-Approx'");
         LOG_ERROR("integration method was used on a more complex scaling relation");
         Throw(TableGenerationError);
@@ -736,7 +818,7 @@ double MFIntegral_Approx(double lnM_lo, double lnM_hi, struct parameters_gsl_MF_
 
     // it is possible for the lower turnover (LW crit or reion feedback)
     //    to be higher than the upper limit (atomic limit) or the condition
-    if (lnM_lo_limit >= lnM_hi_limit || EvaluateSigma(lnM_lo_limit) <= sigma_c) {
+    if (lnM_lo_limit >= lnM_hi_limit || evaluate_sigma(lnM_lo_limit) <= sigma_c) {
         return 0.;
     }
 
@@ -763,10 +845,10 @@ double MFIntegral_Approx(double lnM_lo, double lnM_hi, struct parameters_gsl_MF_
     // not a simple gamma function.
     //  note especially which nu subtracts the condition sigma and not, see Appendix B of Munoz+22
     //  (2110.13919)
-    double sigma_pivot1 = EvaluateSigma(lnMp1);
-    double sigma_pivot2 = EvaluateSigma(lnMp2);
-    double sigma_lo_limit = EvaluateSigma(lnM_lo_limit);
-    double sigma_hi_limit = EvaluateSigma(lnM_hi_limit);
+    double sigma_pivot1 = evaluate_sigma(lnMp1);
+    double sigma_pivot2 = evaluate_sigma(lnMp2);
+    double sigma_lo_limit = evaluate_sigma(lnM_lo_limit);
+    double sigma_hi_limit = evaluate_sigma(lnM_hi_limit);
 
     // These nu use the CMF delta (subtracted the condition delta), but not the condition sigma
     double nu_pivot1_umf = delta_arg / (sigma_pivot1 * sigma_pivot1);
@@ -852,10 +934,10 @@ double IntegratedNdM(double lnM_lo, double lnM_hi, struct parameters_gsl_MF_inte
 // Some wrappers over the integration functions for specific integrals//
 
 /*
- FUNCTION FgtrM(z, M)
+ FUNCTION fcoll_unconditional_eps(z, M)
  Computes the fraction of mass contained in haloes with mass > M at redshift z
  */
-double FgtrM(double z, double M) {
+double fcoll_unconditional_eps(double z, double M) {
     double del, sig;
 
     del = physconst.delta_c_sph / dicke(z);  // regular spherical collapse delta
@@ -877,17 +959,18 @@ double FgtrM_wsigma(double z, double sig) {
     return splined_erfc(del / (sqrt(2) * sig));
 }
 
-double Nhalo_General(double z, double lnM_min, double lnM_max) {
+double nhalo_unconditional(double z, double lnM_min, double lnM_max) {
     struct parameters_gsl_MF_integrals integral_params = {
         .redshift = z,
         .growthf = dicke(z),
         .HMF = matter_options_global->HMF,
         .gamma_type = 1,
     };
-    return IntegratedNdM(lnM_min, lnM_max, integral_params, &u_mf_integrand, 0);
+    double nhalo_integral = IntegratedNdM(lnM_min, lnM_max, integral_params, &u_mf_integrand, 0);
+    return nhalo_integral * RHOcrit * cosmo_params_global->OMm;
 }
 
-double Fcoll_General(double z, double lnM_min, double lnM_max) {
+double fcoll_unconditional(double z, double lnM_min, double lnM_max) {
     struct parameters_gsl_MF_integrals integral_params = {
         .redshift = z,
         .growthf = dicke(z),
@@ -897,71 +980,88 @@ double Fcoll_General(double z, double lnM_min, double lnM_max) {
     return IntegratedNdM(lnM_min, lnM_max, integral_params, &u_fcoll_integrand, 0);
 }
 
-double Nion_General(double z, double lnM_Min, double lnM_Max, double MassTurnover,
-                    ScalingConstants *sc) {
+double nion_unconditional_acg_integral(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                                       ScalingConstants *sc) {
     struct parameters_gsl_MF_integrals params = {
         .redshift = z,
         .growthf = dicke(z),
-        .Mturn_acg = MassTurnover,
-        .alpha_star = sc->alpha_star,
+        .Mturn_acg = mturn_acg,
+        .alpha_star = sc->alpha_star_acg,
         .alpha_esc = sc->alpha_esc,
-        .f_star_norm = log(sc->fstar_10),
-        .f_esc_norm = log(sc->fesc_10),
-        .Mlim_star = log(sc->Mlim_Fstar),
-        .Mlim_esc = log(sc->Mlim_Fesc),
+        .f_star_norm = log(sc->fstar_10_acg),
+        .f_esc_norm = log(sc->fesc_10_acg),
+        .Mlim_star = log(sc->Mlim_Fstar_acg),
+        .Mlim_esc = log(sc->Mlim_Fesc_acg),
         .HMF = matter_options_global->HMF,
         .gamma_type = 3,
     };
-    return IntegratedNdM(lnM_Min, lnM_Max, params, &u_nion_integrand, 0);
+    return IntegratedNdM(lnM_Min, lnM_Max, params, &u_nion_integrand_acg, 0);
 }
 
-double Nion_General_MINI(double z, double lnM_Min, double lnM_Max, double MassTurnover,
-                         ScalingConstants *sc) {
+double nion_unconditional_mcg_integral(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                                       double mturn_mcg, ScalingConstants *sc) {
     struct parameters_gsl_MF_integrals params = {
         .redshift = z,
         .growthf = dicke(z),
-        .Mturn_mcg = MassTurnover,
-        .Mturn_upper = sc->acg_thresh,
-        .alpha_star = sc->alpha_star_mini,
+        .Mturn_mcg = mturn_mcg,
+        .Mturn_upper = sc->atomic_cooling_threshold,
+        .alpha_star = sc->alpha_star_mcg,
         .alpha_esc = sc->alpha_esc,
-        .f_star_norm = log(sc->fstar_7),
-        .f_esc_norm = log(sc->fesc_7),
-        .Mlim_star = log(sc->Mlim_Fstar_mini),
-        .Mlim_esc = log(sc->Mlim_Fesc_mini),
+        .f_star_norm = log(sc->fstar_7_mcg),
+        .f_esc_norm = log(sc->fesc_7_mcg),
+        .Mlim_star = log(sc->Mlim_Fstar_mcg),
+        .Mlim_esc = log(sc->Mlim_Fesc_mcg),
         .HMF = matter_options_global->HMF,
         .gamma_type = 4,
     };
-    return IntegratedNdM(lnM_Min, lnM_Max, params, &u_nion_integrand_mini, 0);
+    return IntegratedNdM(lnM_Min, lnM_Max, params, &u_nion_integrand_mcg, 0);
 }
 
-double Xray_General(double z, double lnM_Min, double lnM_Max, double mturn_acg, double mturn_mcg,
-                    ScalingConstants *sc) {
-    // NOTE:in the _General functions, we don't use the scaling relation constants
-    //  that are z-dependent so we can evaluate them at multiple redshifts without redoing the
-    //  constants
+double xray_emissivity_unconditional_acg(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                                         ScalingConstants *sc) {
+    struct parameters_gsl_MF_integrals params = {
+        .redshift = z,
+        .growthf = dicke(z),
+        .Mturn_acg = mturn_acg,
+        .alpha_star = sc->alpha_star_acg,
+        .f_star_norm = log(sc->fstar_10_acg),
+        .Mlim_star = log(sc->Mlim_Fstar_acg),
+        .HMF = matter_options_global->HMF,
+        .lx_over_sfr_norm = sc->lx_over_sfr_acg,
+        .sfr_timescale = sc->sfr_timescale,
+        .gamma_type = 5,
+    };
+    double xray_integral = IntegratedNdM(lnM_Min, lnM_Max, params, &u_xray_integrand_acg, 0);
+    return xray_integral * RHOcrit * cosmo_params_global->OMm;
+}
+
+double xray_emissivity_unconditional_mcg(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                                         double mturn_mcg, ScalingConstants *sc) {
+    // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
+    // (the multiplication by 1.001 is to avoid floating point issues)
+    if (mturn_acg > sc->atomic_cooling_threshold * 1.001) {
+        return 0.;
+    }
+
     struct parameters_gsl_MF_integrals params = {
         .redshift = z,
         .growthf = dicke(z),
         .Mturn_acg = mturn_acg,
         .Mturn_mcg = mturn_mcg,
-        .Mturn_upper = sc->acg_thresh,
-        .alpha_star = sc->alpha_star,
-        .alpha_esc = sc->alpha_star_mini,  // re-using f_esc for minihalos
-        .f_star_norm = log(sc->fstar_10),
-        .f_esc_norm = log(sc->fstar_7),
-        .Mlim_star = log(sc->Mlim_Fstar),
-        .Mlim_esc = log(sc->Mlim_Fstar_mini),
+        .Mturn_upper = sc->atomic_cooling_threshold,
+        .alpha_star = sc->alpha_star_mcg,
+        .f_star_norm = log(sc->fstar_7_mcg),
+        .Mlim_star = log(sc->Mlim_Fstar_mcg),
         .HMF = matter_options_global->HMF,
-        .l_x_norm = sc->l_x,
-        .l_x_norm_mini = sc->l_x_mini,
-        .t_h = t_hubble(z),
-        .t_star = sc->t_star,
-        .gamma_type = 5,
+        .lx_over_sfr_norm = sc->lx_over_sfr_mcg,
+        .sfr_timescale = sc->sfr_timescale,
+        .gamma_type = 6,
     };
-    return IntegratedNdM(lnM_Min, lnM_Max, params, &u_xray_integrand, 0);
+    double xray_integral = IntegratedNdM(lnM_Min, lnM_Max, params, &u_xray_integrand_mcg, 0);
+    return xray_integral * RHOcrit * cosmo_params_global->OMm;
 }
 
-double Nhalo_Conditional(double growthf, double lnM1, double lnM2, double lnM_cond, double sigma,
+double nhalo_conditional(double growthf, double lnM1, double lnM2, double lnM_cond, double sigma,
                          double delta, int method) {
     struct parameters_gsl_MF_integrals params = {
         .growthf = growthf,
@@ -978,15 +1078,16 @@ double Nhalo_Conditional(double growthf, double lnM1, double lnM2, double lnM_co
     if (delta > MAX_DELTAC_FRAC * get_delta_crit(params.HMF, sigma, growthf)) {
         // this limit is not ideal, but covers floating point errors when we set lnM2==log(M_cond)
         if (lnM_cond * (1 - FRACT_FLOAT_ERR) <= lnM2)
-            return 1. / exp(lnM_cond);
+            return RHOcrit * cosmo_params_global->OMm / exp(lnM_cond);
         else
             return 0.;
     }
 
-    return IntegratedNdM(lnM1, lnM2, params, &c_mf_integrand, method);
+    double nhalo_integral = IntegratedNdM(lnM1, lnM2, params, &c_mf_integrand, method);
+    return nhalo_integral * RHOcrit * cosmo_params_global->OMm;
 }
 
-double Mcoll_Conditional(double growthf, double lnM1, double lnM2, double lnM_cond, double sigma,
+double fcoll_conditional(double growthf, double lnM1, double lnM2, double lnM_cond, double sigma,
                          double delta, int method) {
     struct parameters_gsl_MF_integrals params = {
         .growthf = growthf,
@@ -1008,19 +1109,19 @@ double Mcoll_Conditional(double growthf, double lnM1, double lnM2, double lnM_co
     return IntegratedNdM(lnM1, lnM2, params, &c_fcoll_integrand, method);
 }
 
-double Nion_ConditionalM_MINI(double growthf, double lnM1, double lnM2, double lnM_cond,
-                              double sigma2, double delta2, double MassTurnover,
-                              ScalingConstants *sc, int method) {
+double nion_conditional_mcg_integral(double growthf, double lnM1, double lnM2, double lnM_cond,
+                                     double sigma2, double delta2, double mturn_acg,
+                                     double mturn_mcg, ScalingConstants *sc, int method) {
     struct parameters_gsl_MF_integrals params = {
         .growthf = growthf,
-        .Mturn_mcg = MassTurnover,
-        .Mturn_upper = sc->acg_thresh,
-        .alpha_star = sc->alpha_star_mini,
+        .Mturn_mcg = mturn_mcg,
+        .Mturn_upper = sc->atomic_cooling_threshold,
+        .alpha_star = sc->alpha_star_mcg,
         .alpha_esc = sc->alpha_esc,
-        .f_star_norm = log(sc->fstar_7),
-        .f_esc_norm = log(sc->fesc_7),
-        .Mlim_star = log(sc->Mlim_Fstar_mini),
-        .Mlim_esc = log(sc->Mlim_Fesc_mini),
+        .f_star_norm = log(sc->fstar_7_mcg),
+        .f_esc_norm = log(sc->fesc_7_mcg),
+        .Mlim_star = log(sc->Mlim_Fstar_mcg),
+        .Mlim_esc = log(sc->Mlim_Fesc_mcg),
         .HMF = matter_options_global->HMF,
         .sigma_cond = sigma2,
         .delta = delta2,
@@ -1035,29 +1136,31 @@ double Nion_ConditionalM_MINI(double growthf, double lnM1, double lnM2, double l
         // this limit is not ideal, but covers floating point errors when we set lnM2==log(M_cond)
         // NOTE: condition mass is used as if it were Lagrangian (no 1+delta)
         if (lnM_cond * (1 - FRACT_FLOAT_ERR) <= lnM2)
-            return nion_fraction_mini(lnM_cond, &params) / exp(lnM_cond);
+            return nion_fraction_mcg(lnM_cond, &params) / exp(lnM_cond);
         else
             return 0.;
     }
 
     // If we don't have a corresponding CMF, use EPS and normalise
     // NOTE: it's possible we may want to use another default
-    if (params.HMF != 0 && params.HMF != 1 && params.HMF != 4) params.HMF = 0;
+    if (params.HMF != HMF_PS && params.HMF != HMF_ST && params.HMF != HMF_DELOS)
+        params.HMF = HMF_PS;
 
-    return IntegratedNdM(lnM1, lnM2, params, &c_nion_integrand_mini, method);
+    return IntegratedNdM(lnM1, lnM2, params, &c_nion_integrand_mcg, method);
 }
 
-double Nion_ConditionalM(double growthf, double lnM1, double lnM2, double lnM_cond, double sigma2,
-                         double delta2, double MassTurnover, ScalingConstants *sc, int method) {
+double nion_conditional_acg_integral(double growthf, double lnM1, double lnM2, double lnM_cond,
+                                     double sigma2, double delta2, double mturn_acg,
+                                     ScalingConstants *sc, int method) {
     struct parameters_gsl_MF_integrals params = {
         .growthf = growthf,
-        .Mturn_acg = MassTurnover,
-        .alpha_star = sc->alpha_star,
+        .Mturn_acg = mturn_acg,
+        .alpha_star = sc->alpha_star_acg,
         .alpha_esc = sc->alpha_esc,
-        .f_star_norm = log(sc->fstar_10),
-        .f_esc_norm = log(sc->fesc_10),
-        .Mlim_star = log(sc->Mlim_Fstar),
-        .Mlim_esc = log(sc->Mlim_Fesc),
+        .f_star_norm = log(sc->fstar_10_acg),
+        .f_esc_norm = log(sc->fesc_10_acg),
+        .Mlim_star = log(sc->Mlim_Fstar_acg),
+        .Mlim_esc = log(sc->Mlim_Fesc_acg),
         .HMF = matter_options_global->HMF,
         .sigma_cond = sigma2,
         .delta = delta2,
@@ -1071,38 +1174,31 @@ double Nion_ConditionalM(double growthf, double lnM1, double lnM2, double lnM_co
         // this limit is not ideal, but covers floating point errors when we set lnM2==log(M_cond)
         // NOTE: condition mass is used as if it were Lagrangian (no 1+delta)
         if (lnM_cond * (1 - FRACT_FLOAT_ERR) <= lnM2)
-            return nion_fraction(lnM_cond, &params) / exp(lnM_cond);
+            return nion_fraction_acg(lnM_cond, &params) / exp(lnM_cond);
 
         return 0.;
     }
 
     // If we don't have a corresponding CMF, use EPS and normalise
     // NOTE: it's possible we may want to use another default
-    if (params.HMF != 0 && params.HMF != 1 && params.HMF != 4) params.HMF = 0;
-    return IntegratedNdM(lnM1, lnM2, params, &c_nion_integrand, method);
+    if (params.HMF != HMF_PS && params.HMF != HMF_ST && params.HMF != HMF_DELOS)
+        params.HMF = HMF_PS;
+    return IntegratedNdM(lnM1, lnM2, params, &c_nion_integrand_acg, method);
 }
 
-double Xray_ConditionalM(double redshift, double growthf, double lnM1, double lnM2, double lnM_cond,
-                         double sigma2, double delta2, double mturn_acg, double mturn_mcg,
-                         ScalingConstants *sc, int method) {
-    // re-using escape fraction for minihalo parameters
+double xray_emissivity_conditional_acg(double redshift, double growthf, double lnM1, double lnM2,
+                                       double lnM_cond, double sigma2, double delta2,
+                                       double mturn_acg, ScalingConstants *sc, int method) {
     struct parameters_gsl_MF_integrals params = {
         .redshift = redshift,
         .growthf = growthf,
         .Mturn_acg = mturn_acg,
-        .Mturn_mcg = mturn_mcg,
-        .Mturn_upper = sc->acg_thresh,
-        .alpha_star = sc->alpha_star,
-        .alpha_esc = sc->alpha_star_mini,  // re-using f_esc for minihalos
-        .f_star_norm = log(sc->fstar_10),
-        .f_esc_norm = log(sc->fstar_7),
-        .Mlim_star = log(sc->Mlim_Fstar),
-        .Mlim_esc = log(sc->Mlim_Fstar_mini),
+        .alpha_star = sc->alpha_star_acg,
+        .f_star_norm = log(sc->fstar_10_acg),
+        .Mlim_star = log(sc->Mlim_Fstar_acg),
         .HMF = matter_options_global->HMF,
-        .l_x_norm = sc->l_x,
-        .l_x_norm_mini = sc->l_x_mini,
-        .t_h = sc->t_h,
-        .t_star = sc->t_star,
+        .lx_over_sfr_norm = sc->lx_over_sfr_acg,
+        .sfr_timescale = sc->sfr_timescale,
         .sigma_cond = sigma2,
         .delta = delta2,
         .gamma_type = -5,
@@ -1114,16 +1210,193 @@ double Xray_ConditionalM(double redshift, double growthf, double lnM1, double ln
         // this limit is not ideal, but covers floating point errors when we set lnM2==log(M_cond)
         // NOTE: condition mass is used as if it were Lagrangian (no 1+delta)
         if (lnM_cond * (1 - FRACT_FLOAT_ERR) <= lnM2)
-            return xray_fraction_doublePL(lnM_cond, &params) / exp(lnM_cond);
+            return xray_fraction_doublePL_acg(lnM_cond, &params) / exp(lnM_cond);
         else
             return 0.;
     }
 
     // If we don't have a corresponding CMF, use EPS and normalise
     // NOTE: it's possible we may want to use another default
-    if (params.HMF != 0 && params.HMF != 1 && params.HMF != 4) params.HMF = 0;
+    if (params.HMF != HMF_PS && params.HMF != HMF_ST && params.HMF != HMF_DELOS)
+        params.HMF = HMF_PS;
 
-    return IntegratedNdM(lnM1, lnM2, params, &c_xray_integrand, method);
+    double xray_integral = IntegratedNdM(lnM1, lnM2, params, &c_xray_integrand_acg, method);
+    return xray_integral * RHOcrit * cosmo_params_global->OMm;
+}
+
+double xray_emissivity_conditional_mcg(double redshift, double growthf, double lnM1, double lnM2,
+                                       double lnM_cond, double sigma2, double delta2,
+                                       double mturn_acg, double mturn_mcg, ScalingConstants *sc,
+                                       int method) {
+    // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
+    // (the multiplication by 1.001 is to avoid floating point issues)
+    if (mturn_acg > sc->atomic_cooling_threshold * 1.001) {
+        return 0.;
+    }
+
+    struct parameters_gsl_MF_integrals params = {
+        .redshift = redshift,
+        .growthf = growthf,
+        .Mturn_acg = mturn_acg,
+        .Mturn_mcg = mturn_mcg,
+        .Mturn_upper = sc->atomic_cooling_threshold,
+        .alpha_star = sc->alpha_star_mcg,
+        .f_star_norm = log(sc->fstar_7_mcg),
+        .Mlim_star = log(sc->Mlim_Fstar_mcg),
+        .HMF = matter_options_global->HMF,
+        .lx_over_sfr_norm = sc->lx_over_sfr_mcg,
+        .sfr_timescale = sc->sfr_timescale,
+        .sigma_cond = sigma2,
+        .delta = delta2,
+        .gamma_type = -6,
+    };
+
+    if (lnM1 >= lnM_cond) return 0.;
+    // return 1 halo at the condition mass if delta is exceeded
+    if (delta2 > MAX_DELTAC_FRAC * get_delta_crit(params.HMF, sigma2, growthf)) {
+        // this limit is not ideal, but covers floating point errors when we set lnM2==log(M_cond)
+        // NOTE: condition mass is used as if it were Lagrangian (no 1+delta)
+        if (lnM_cond * (1 - FRACT_FLOAT_ERR) <= lnM2)
+            return xray_fraction_doublePL_mcg(lnM_cond, &params) / exp(lnM_cond);
+        else
+            return 0.;
+    }
+
+    // If we don't have a corresponding CMF, use EPS and normalise
+    // NOTE: it's possible we may want to use another default
+    if (params.HMF != HMF_PS && params.HMF != HMF_ST && params.HMF != HMF_DELOS)
+        params.HMF = HMF_PS;
+
+    double xray_integral = IntegratedNdM(lnM1, lnM2, params, &c_xray_integrand_mcg, method);
+    return xray_integral * RHOcrit * cosmo_params_global->OMm;
+}
+
+double sfrd_unconditional_acg(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                              ScalingConstants *sc) {
+    double sfrd_integral;
+    if (source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL)) {
+        // NOTE: We use the same Nion integral to compute the SFRD integral, but we eliminate the
+        // escape fraction terms
+        ScalingConstants sc_sfrd;
+        sc_sfrd = evolve_scaling_constants_sfr(sc);
+        sfrd_integral = nion_unconditional_acg_integral(z, lnM_Min, lnM_Max, mturn_acg, &sc_sfrd);
+    } else {
+        sfrd_integral = dfcoll_dz_unconditional(z, lnM_Min, lnM_Max);
+    }
+    return sfrd_integral * RHOcrit * cosmo_params_global->OMb * sc->fstar_10_acg /
+           sc->sfr_timescale;
+}
+
+double sfrd_unconditional_mcg(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                              double mturn_mcg, ScalingConstants *sc) {
+    // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
+    // (the multiplication by 1.001 is to avoid floating point issues)
+    if (mturn_acg > sc->atomic_cooling_threshold * 1.001) {
+        return 0.;
+    }
+
+    // NOTE: We use the same Nion integral to compute the SFRD integral, but we eliminate the escape
+    // fraction terms
+    ScalingConstants sc_sfrd;
+    sc_sfrd = evolve_scaling_constants_sfr(sc);
+    double sfrd_integral =
+        nion_unconditional_mcg_integral(z, lnM_Min, lnM_Max, mturn_acg, mturn_mcg, &sc_sfrd);
+    return sfrd_integral * RHOcrit * cosmo_params_global->OMb * sc->fstar_7_mcg / sc->sfr_timescale;
+}
+
+double nion_unconditional_acg(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                              ScalingConstants *sc) {
+    double nion_integral, nion_prefactor;
+    if (source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL)) {
+        nion_integral = nion_unconditional_acg_integral(z, lnM_Min, lnM_Max, mturn_acg, sc);
+        nion_prefactor = sc->fstar_10_acg * sc->fesc_10_acg * sc->pop2_ion;
+    } else {
+        nion_integral = fcoll_unconditional(z, lnM_Min, lnM_Max);
+        nion_prefactor = astro_params_global->HII_EFF_FACTOR;
+    }
+    return nion_integral * nion_prefactor;
+}
+
+double nion_unconditional_mcg(double z, double lnM_Min, double lnM_Max, double mturn_acg,
+                              double mturn_mcg, ScalingConstants *sc) {
+    // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
+    // (the multiplication by 1.001 is to avoid floating point issues)
+    if (mturn_acg > sc->atomic_cooling_threshold * 1.001) {
+        return 0.;
+    }
+
+    double nion_integral, nion_prefactor;
+    nion_integral = nion_unconditional_mcg_integral(z, lnM_Min, lnM_Max, mturn_acg, mturn_mcg, sc);
+    nion_prefactor = sc->fstar_7_mcg * sc->fesc_7_mcg * sc->pop3_ion;
+    return nion_integral * nion_prefactor;
+}
+
+double sfrd_conditional_acg(double growthf, double lnM1, double lnM2, double lnM_cond,
+                            double sigma2, double delta2, double mturn_acg, ScalingConstants *sc,
+                            int method) {
+    double sfrd_integral;
+    if (source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL)) {
+        // NOTE: We use the same Nion integral to compute the SFRD integral, but we eliminate the
+        // escape fraction terms
+        ScalingConstants sc_sfrd;
+        sc_sfrd = evolve_scaling_constants_sfr(sc);
+        sfrd_integral = nion_conditional_acg_integral(growthf, lnM1, lnM2, lnM_cond, sigma2, delta2,
+                                                      mturn_acg, &sc_sfrd, method);
+    } else {
+        sfrd_integral = dfcoll_dz_conditional_eps(sc->redshift, sc->sigma_min_sfr, delta2, sigma2);
+    }
+    return sfrd_integral * RHOcrit * cosmo_params_global->OMb * sc->fstar_10_acg /
+           sc->sfr_timescale;
+}
+
+double sfrd_conditional_mcg(double growthf, double lnM1, double lnM2, double lnM_cond,
+                            double sigma2, double delta2, double mturn_acg, double mturn_mcg,
+                            ScalingConstants *sc, int method) {
+    // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
+    // (the multiplication by 1.001 is to avoid floating point issues)
+    if (mturn_acg > sc->atomic_cooling_threshold * 1.001) {
+        return 0.;
+    }
+
+    // NOTE: We use the same Nion integral to compute the SFRD integral, but we eliminate the escape
+    // fraction terms
+    ScalingConstants sc_sfrd;
+    sc_sfrd = evolve_scaling_constants_sfr(sc);
+
+    double sfrd_integral = nion_conditional_mcg_integral(
+        growthf, lnM1, lnM2, lnM_cond, sigma2, delta2, mturn_acg, mturn_mcg, &sc_sfrd, method);
+    return sfrd_integral * RHOcrit * cosmo_params_global->OMb * sc->fstar_7_mcg / sc->sfr_timescale;
+}
+
+double nion_conditional_acg(double growthf, double lnM1, double lnM2, double lnM_cond,
+                            double sigma2, double delta2, double mturn_acg, ScalingConstants *sc,
+                            int method) {
+    double nion_integral, nion_prefactor;
+    if (source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL)) {
+        nion_integral = nion_conditional_acg_integral(growthf, lnM1, lnM2, lnM_cond, sigma2, delta2,
+                                                      mturn_acg, sc, method);
+        nion_prefactor = sc->fstar_10_acg * sc->fesc_10_acg * sc->pop2_ion;
+    } else {
+        nion_integral = fcoll_conditional_eps(growthf, delta2, sc->sigma_min_ion, sigma2);
+        nion_prefactor = astro_params_global->HII_EFF_FACTOR;
+    }
+    return nion_integral * nion_prefactor;
+}
+
+double nion_conditional_mcg(double growthf, double lnM1, double lnM2, double lnM_cond,
+                            double sigma2, double delta2, double mturn_acg, double mturn_mcg,
+                            ScalingConstants *sc, int method) {
+    // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
+    // (the multiplication by 1.001 is to avoid floating point issues)
+    if (mturn_acg > sc->atomic_cooling_threshold * 1.001) {
+        return 0.;
+    }
+
+    double nion_integral, nion_prefactor;
+    nion_integral = nion_conditional_mcg_integral(growthf, lnM1, lnM2, lnM_cond, sigma2, delta2,
+                                                  mturn_acg, mturn_mcg, sc, method);
+    nion_prefactor = sc->fstar_7_mcg * sc->fesc_7_mcg * sc->pop3_ion;
+    return nion_integral * nion_prefactor;
 }
 
 float erfcc(float x) {
@@ -1160,7 +1433,7 @@ double splined_erfc(double x) {
 */
 
 // I wrote a version of FgtrM which takes the growth func instead of z for a bit of speed
-double FgtrM_bias_fast(float growthf, float del_bias, float sig_small, float sig_large) {
+double fcoll_conditional_eps(float growthf, float del_bias, float sig_small, float sig_large) {
     double del, sig;
     if (sig_large > sig_small) {  // biased region is smaller that halo!
         LOG_ERROR("Trying to compute FgtrM in region where M_min > M_max");
@@ -1184,15 +1457,15 @@ double FgtrM_bias_fast(float growthf, float del_bias, float sig_small, float sig
 
 /* Uses sigma parameters instead of Mass for scale */
 double sigmaparam_FgtrM_bias(float z, float sigsmallR, float del_bias, float sig_bias) {
-    return FgtrM_bias_fast(dicke(z), del_bias, sigsmallR, sig_bias);
+    return fcoll_conditional_eps(dicke(z), del_bias, sigsmallR, sig_bias);
 }
 
 double FgtrM_bias(double z, double M, double del_bias, double sig_bias) {
-    return sigmaparam_FgtrM_bias(z, EvaluateSigma(log(M)), del_bias, sig_bias);
+    return sigmaparam_FgtrM_bias(z, evaluate_sigma(log(M)), del_bias, sig_bias);
 }
 
-//  Redshift derivative of the conditional collapsed fraction
-float dfcoll_dz(float z, float sigma_min, float del_bias, float sig_bias) {
+//  Redshift derivative of the conditional collapsed fraction (assuming EPS)
+float dfcoll_dz_conditional_eps(float z, float sigma_min, float del_bias, float sig_bias) {
     double dz, z1, z2;
     double fc1, fc2, ans;
 
@@ -1201,6 +1474,19 @@ float dfcoll_dz(float z, float sigma_min, float del_bias, float sig_bias) {
     z2 = z - dz;
     fc1 = sigmaparam_FgtrM_bias(z1, sigma_min, del_bias, sig_bias);
     fc2 = sigmaparam_FgtrM_bias(z2, sigma_min, del_bias, sig_bias);
+    ans = (fc1 - fc2) / (2.0 * dz);
+    return ans;
+}
+
+//  Redshift derivative of the unconditional collapsed fraction (for any HMF)
+double dfcoll_dz_unconditional(float z, double lnMmin, double lnMmax) {
+    double dz, z1, z2;
+    double fc1, fc2, ans;
+    dz = 0.001;
+    z1 = z + dz;
+    z2 = z - dz;
+    fc1 = fcoll_unconditional(z1, lnMmin, lnMmax);
+    fc2 = fcoll_unconditional(z2, lnMmin, lnMmax);
     ans = (fc1 - fc2) / (2.0 * dz);
     return ans;
 }
@@ -1255,22 +1541,23 @@ float Mass_limit_bisection(float Mmin, float Mmax, float PL, float FRAC) {
     return (0.0);
 }
 // set the minimum source mass for the integrals, If we have an exponential cutoff we go below the
-// chosen mass by a factor of 50 NOTE: previously, with USE_MINI_HALOS, the sigma table was
+// chosen mass by a factor of 50 NOTE: previously, with USE_MCGS, the sigma table was
 // initialised with M_MIN_INTEGRAL/50, but then all integrals perofmed
 //       from M_MIN_INTEGRAL
 double minimum_source_mass(double redshift, bool xray) {
     double Mmin, min_factor, mu_factor, t_vir_min;
-    if (matter_options_global->SOURCE_MODEL > 0 && !astro_options_global->USE_MINI_HALOS)
+    if (source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL) &&
+        !astro_options_global->USE_MCGS)
         min_factor = 50.;  // small lower bound to cover far below the turnover
     else
         min_factor = 1.;  // sharp cutoff
 
-    if (astro_options_global->USE_MINI_HALOS) {
+    if (astro_options_global->USE_MCGS) {
         Mmin = M_MIN_INTEGRAL;  // overrides the rest of the options
     } else if (astro_options_global->M_MIN_in_Mass) {
         // NOTE: previously this divided Mturn by 50 in spin temperature, but not in the ionised box
         //      which I think is a bug with M_MIN_in_Mass, since there is a sharp cutoff
-        Mmin = astro_params_global->M_TURN;
+        Mmin = astro_params_global->M_TURN_STELLAR_FEEDBACK;
     } else {
         // if the virial temp minimum is set below ionisation we need to set mu accordingly
         t_vir_min = xray ? astro_params_global->X_RAY_Tvir_MIN : astro_params_global->ION_Tvir_MIN;

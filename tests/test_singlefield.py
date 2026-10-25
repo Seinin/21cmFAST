@@ -12,7 +12,7 @@ import pytest
 import py21cmfast as p21c
 from py21cmfast import (
     BrightnessTemp,
-    HaloBox,
+    EmissivityFields,
     HaloCatalog,
     InitialConditions,
     IonizedBox,
@@ -20,12 +20,23 @@ from py21cmfast import (
     PerturbedField,
     TsBox,
 )
+from py21cmfast.drivers.single_field import setup_radiation_fields
+from py21cmfast.wrapper.arrays import Array
 
 
 @pytest.fixture(scope="module")
 def ic_newseed(default_input_struct, cache: p21c.OutputCache):
     return p21c.compute_initial_conditions(
         inputs=default_input_struct.clone(random_seed=33), write=True, cache=cache
+    )
+
+
+@pytest.fixture(scope="module")
+def ic_with_halos(default_input_struct, cache: p21c.OutputCache):
+    return p21c.compute_initial_conditions(
+        inputs=default_input_struct.evolve_input_structs(SOURCE_MODEL="CHMF-SAMPLER"),
+        write=True,
+        cache=cache,
     )
 
 
@@ -68,10 +79,25 @@ def spin_temp_evolution(ic: InitialConditions, default_input_struct_ts: TsBox, c
             inputs=default_input_struct_ts,
             cache=cache,
         )
+        emissivity_fields = p21c.compute_emissivity_fields(
+            redshift=z,
+            initial_conditions=ic,
+            perturbed_field=pt,
+            inputs=default_input_struct_ts,
+            cache=cache,
+        )
+
+        rf = p21c.compute_radiation_fields(
+            emissivity_fields_list=[emissivity_fields],
+            redshift=z,
+            cache=cache,
+        )
+
         st = p21c.compute_spin_temperature(
             initial_conditions=ic,
             perturbed_field=pt,
             previous_spin_temp=st_prev,
+            radiation_fields=rf,
             inputs=default_input_struct_ts,
             cache=cache,
         )
@@ -79,6 +105,8 @@ def spin_temp_evolution(ic: InitialConditions, default_input_struct_ts: TsBox, c
             {
                 "redshift": z,
                 "perturbed_field": pt,
+                "emissivity_fields": emissivity_fields,
+                "radiation_fields": rf,
                 "spin_temp": st,
             }
         )
@@ -129,7 +157,7 @@ def test_new_seeds(
     # we didn't write it, and this has a different seed
     assert cache.find_existing(pf) is None
     assert pf.random_seed != perturb_field_lowz.random_seed
-    assert not np.all(pf.density.value == perturb_field_lowz.density.value)
+    assert not np.all(pf.density == perturb_field_lowz.density)
 
     # Ionization Box
     with pytest.raises(
@@ -149,9 +177,7 @@ def test_new_seeds(
     # we didn't write it, and this has a different seed
     assert cache.find_existing(ib) is None
     assert ib.random_seed != ionize_box_lowz.random_seed
-    assert not np.all(
-        ib.neutral_fraction.value == ionize_box_lowz.neutral_fraction.value
-    )
+    assert not np.all(ib.neutral_fraction == ionize_box_lowz.neutral_fraction)
 
 
 def test_ib_from_pf(perturbed_field, ic, cache):
@@ -234,7 +260,7 @@ def test_parameter_override(
     assert pf.inputs != ic.inputs
     assert pf != perturbed_field
 
-    inputs_changeastro = inputs_changenodes.evolve_input_structs(F_STAR10=-3.0)
+    inputs_changeastro = inputs_changenodes.evolve_input_structs(F_STAR10_ACG=-3.0)
 
     ib = p21c.compute_ionization_field(
         initial_conditions=ic,
@@ -277,19 +303,40 @@ def test_incompatible_parameters(
         )
 
 
-def test_using_cached_halo_catalog(ic, test_direc):
+@pytest.mark.parametrize("regenerate", [True, False])
+def test_halo_catalog_trim(ic_with_halos, cache, regenerate):
+    """Test whether the halo catalog is correctly trimmed to the number of halos found."""
+    halo_catalog = p21c.determine_halo_catalog(
+        redshift=10.0,
+        initial_conditions=ic_with_halos,
+        write=True,
+        cache=cache,
+        regenerate=regenerate,
+    )
+
+    # Make sure the size of the halo catalog is the same as the number of halos that were found
+    assert halo_catalog.buffer_size == halo_catalog.n_halos
+    assert halo_catalog.halo_masses.shape == (halo_catalog.n_halos,)
+    assert halo_catalog.star_rng.shape == (halo_catalog.n_halos,)
+    assert halo_catalog.sfr_rng.shape == (halo_catalog.n_halos,)
+    assert halo_catalog.xray_rng.shape == (halo_catalog.n_halos,)
+    assert halo_catalog.halo_coords.shape == (halo_catalog.n_halos, 3)
+
+
+def test_using_cached_halo_catalog(ic_with_halos, test_direc):
     """Test whether the C-based memory in halo fields is cached correctly.
 
     Prior to v3.1 this was segfaulting, so this test ensure that this behaviour does
     not regress.
     """
     cache = OutputCache(test_direc)
+
     halo_catalog = p21c.determine_halo_catalog(
-        redshift=10.0, initial_conditions=ic, write=True, cache=cache
+        redshift=10.0, initial_conditions=ic_with_halos, write=True, cache=cache
     )
 
     pt_halos = p21c.perturb_halo_catalog(
-        initial_conditions=ic,
+        initial_conditions=ic_with_halos,
         halo_catalog=halo_catalog,
         write=True,
         cache=cache,
@@ -299,24 +346,20 @@ def test_using_cached_halo_catalog(ic, test_direc):
     # Now get the halo field again at the same redshift -- should be cached
     new_halo_catalog = p21c.determine_halo_catalog(
         redshift=10.0,
-        initial_conditions=ic,
+        initial_conditions=ic_with_halos,
         write=False,
         regenerate=False,
     )
 
     new_pt_halos = p21c.perturb_halo_catalog(
-        initial_conditions=ic,
+        initial_conditions=ic_with_halos,
         halo_catalog=new_halo_catalog,
         write=False,
         regenerate=False,
     )
 
-    np.testing.assert_allclose(
-        new_halo_catalog.halo_masses.value, halo_catalog.halo_masses.value
-    )
-    np.testing.assert_allclose(
-        pt_halos.halo_coords.value, new_pt_halos.halo_coords.value
-    )
+    np.testing.assert_allclose(new_halo_catalog.halo_masses, halo_catalog.halo_masses)
+    np.testing.assert_allclose(pt_halos.halo_coords, new_pt_halos.halo_coords)
 
 
 def test_incompatible_redshifts(default_input_struct, ic):
@@ -363,6 +406,10 @@ def test_incompatible_redshifts(default_input_struct, ic):
 
 def test_photoncons_backend_error(redshift, default_input_struct, ic):
     """Test whether the error is raised when you try a photoncons run without proper setup."""
+    from py21cmfast.wrapper.photoncons import _photoncons_state
+
+    _photoncons_state.calibration_inputs = None
+
     inputs = default_input_struct.evolve_input_structs(PHOTON_CONS_TYPE="z-photoncons")
 
     # first test if the error occurs with no inputs
@@ -425,19 +472,32 @@ def test_global_properties(
     assert bt.global_Tb == np.mean(bt.get("brightness_temp"))
 
 
-def test_bad_input_structs(default_input_struct_ts):
+def test_bad_input_structs(default_input_struct_ts, spin_temp_evolution):
     """Test that we raise errors when required input structs are omitted."""
     # setting parameters for the maximum number of fields required
     test_inputs = default_input_struct_ts.evolve_input_structs(
-        USE_MINI_HALOS=True,
+        USE_MCGS=True,
         SOURCE_MODEL="CHMF-SAMPLER",
-        INHOMO_RECO=True,
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
+        V_CB_MODEL="FLUCTS",
+        POWER_SPECTRUM="CLASS",
+        K_MAX_FOR_CLASS=1.0,
+        M_TURN_STELLAR_FEEDBACK=5.0,
     ).clone(node_redshifts=(35.0, 11.0, 10.0))
+
+    test_inputs_eulerian = test_inputs.evolve_input_structs(
+        SOURCE_MODEL="E-INTEGRAL",
+        V_CB_MODEL="FLUCTS",
+        POWER_SPECTRUM="CLASS",
+        K_MAX_FOR_CLASS=1.0,
+    )
 
     # We don't need to compute since we arent testing a successful run
     ic = InitialConditions.new(inputs=test_inputs)
+    ic_eulerian = InitialConditions.new(inputs=test_inputs_eulerian)
     hf = HaloCatalog.new(redshift=10.0, inputs=test_inputs, buffer_size=1)
-    hb = HaloBox.new(redshift=10.0, inputs=test_inputs)
+    emissivity_fields = EmissivityFields.new(redshift=10.0, inputs=test_inputs)
     pt = PerturbedField.new(redshift=10.0, inputs=test_inputs)
     pt_p = PerturbedField.new(redshift=11.0, inputs=test_inputs)
     st = TsBox.new(redshift=10.0, inputs=test_inputs)
@@ -462,11 +522,37 @@ def test_bad_input_structs(default_input_struct_ts):
             previous_spin_temp=st_p,
         )
 
-    # HaloBox
+    # EmissivityFields
+    with pytest.raises(
+        ValueError, match="You must provide initial_conditions for SOURCE_MODEL"
+    ):
+        p21c.compute_emissivity_fields(
+            redshift=10.0, initial_conditions=None, inputs=test_inputs, halo_catalog=hf
+        )
+
+    with pytest.raises(
+        ValueError, match="You must provide initial_conditions for SOURCE_MODEL"
+    ):
+        p21c.compute_emissivity_fields(
+            redshift=10.0,
+            initial_conditions=None,
+            inputs=test_inputs_eulerian,
+        )
+
+    with pytest.raises(
+        ValueError, match="You must provide perturbed_field for SOURCE_MODEL"
+    ):
+        p21c.compute_emissivity_fields(
+            redshift=10.0,
+            initial_conditions=ic_eulerian,
+            perturbed_field=None,
+            inputs=test_inputs_eulerian,
+        )
+
     with pytest.raises(
         ValueError, match="You must provide halo_catalog for SOURCE_MODEL"
     ):
-        p21c.compute_halo_grid(
+        p21c.compute_emissivity_fields(
             redshift=10.0,
             initial_conditions=ic,
             previous_ionize_box=ib_p,
@@ -475,7 +561,7 @@ def test_bad_input_structs(default_input_struct_ts):
     with pytest.raises(
         ValueError, match="Below Z_HEAT_MAX you must specify the previous_spin_temp"
     ):
-        p21c.compute_halo_grid(
+        p21c.compute_emissivity_fields(
             redshift=10.0,
             initial_conditions=ic,
             halo_catalog=hf,
@@ -484,20 +570,17 @@ def test_bad_input_structs(default_input_struct_ts):
     with pytest.raises(
         ValueError, match="Below Z_HEAT_MAX you must specify the previous_spin_temp"
     ):
-        p21c.compute_halo_grid(
+        p21c.compute_emissivity_fields(
             redshift=10.0,
             initial_conditions=ic,
             halo_catalog=hf,
         )
 
-    # TsBox
-    with pytest.raises(
-        ValueError,
-        match="xray_source_box is required for SOURCE_MODEL",
-    ):
-        p21c.compute_spin_temperature(
-            initial_conditions=ic,
-            perturbed_field=pt,
+    # RadiationFields
+    with pytest.raises(ValueError, match="emissivity_fields_list must be provided"):
+        p21c.compute_radiation_fields(
+            redshift=10.0,
+            previous_ionize_box=ib_p,
             previous_spin_temp=st_p,
         )
 
@@ -510,7 +593,7 @@ def test_bad_input_structs(default_input_struct_ts):
             initial_conditions=ic,
             perturbed_field=pt,
             previous_perturbed_field=pt_p,
-            halobox=hb,
+            emissivity_fields=emissivity_fields,
             spin_temp=st,
         )
     with pytest.raises(
@@ -520,11 +603,13 @@ def test_bad_input_structs(default_input_struct_ts):
         p21c.compute_ionization_field(
             initial_conditions=ic,
             perturbed_field=pt,
-            halobox=hb,
+            emissivity_fields=emissivity_fields,
             previous_ionized_box=ib_p,
             spin_temp=st,
         )
-    with pytest.raises(ValueError, match="A HaloBox must be provided for SOURCE_MODEL"):
+    with pytest.raises(
+        ValueError, match="EmissivityFields must be provided for SOURCE_MODEL"
+    ):
         p21c.compute_ionization_field(
             initial_conditions=ic,
             perturbed_field=pt,
@@ -539,6 +624,152 @@ def test_bad_input_structs(default_input_struct_ts):
             initial_conditions=ic,
             perturbed_field=pt,
             previous_perturbed_field=pt_p,
-            halobox=hb,
+            emissivity_fields=emissivity_fields,
             previous_ionized_box=ib_p,
         )
+
+    # BrightnessTemp
+    with pytest.raises(ValueError, match="USE_TS_FLUCT=True, but have not provided"):
+        p21c.brightness_temperature(
+            ionized_box=IonizedBox.new(redshift=10.0, inputs=test_inputs),
+            perturbed_field=pt,
+        )
+
+    # TsBox
+    with pytest.raises(ValueError, match="radiation_fields is required"):
+        p21c.compute_spin_temperature(
+            initial_conditions=ic,
+            perturbed_field=pt,
+            inputs=test_inputs,
+            previous_spin_temp=st_p,
+        )
+
+    prev_st = spin_temp_evolution[-2]["spin_temp"]
+    emissivity_fields1 = spin_temp_evolution[-1]["emissivity_fields"]
+    emissivity_fields2 = spin_temp_evolution[-2]["emissivity_fields"]
+    emissivity_fields3 = spin_temp_evolution[-3]["emissivity_fields"]
+
+    rad_setup = setup_radiation_fields(
+        redshift=default_input_struct_ts.node_redshifts[-1],
+        previous_spin_temp=prev_st,
+        emissivity_fields_list=[emissivity_fields1, emissivity_fields2],
+    )
+    with pytest.raises(
+        ValueError,
+        match="The redshifts of the input emissivity_fields do not match those of the input rad_setup!",
+    ):
+        p21c.compute_radiation_fields(
+            emissivity_fields_list=[emissivity_fields1, emissivity_fields3],
+            redshift=default_input_struct_ts.node_redshifts[-1],
+            rad_setup=rad_setup,
+        )
+
+
+def test_none_struct_inputs_raise_before_c(ic, spin_temp_evolution):
+    """Test that boxes required by the C code cannot be passed as None (#795).
+
+    Previously these raised obscure cffi TypeErrors or AttributeErrors.
+    The generic fallback in compute() is tested in test_output_structs.
+    """
+    prev, curr = spin_temp_evolution[-2], spin_temp_evolution[-1]
+    z = curr["redshift"]
+    efs = [prev["emissivity_fields"], curr["emissivity_fields"]]
+    no_prev_ts = "You must specify the previous_spin_temp"
+
+    with pytest.raises(ValueError, match=no_prev_ts):
+        setup_radiation_fields(redshift=z, emissivity_fields_list=efs)
+
+    rad_setup = setup_radiation_fields(
+        redshift=z, emissivity_fields_list=efs, previous_spin_temp=prev["spin_temp"]
+    )
+    with pytest.raises(ValueError, match=no_prev_ts):
+        p21c.compute_radiation_fields(
+            redshift=z,
+            emissivity_fields_list=efs,
+            rad_setup=rad_setup,
+            perturbed_field=curr["perturbed_field"],
+        )
+    with pytest.raises(ValueError, match="You must specify the perturbed_field"):
+        p21c.compute_radiation_fields(
+            redshift=z,
+            emissivity_fields_list=efs,
+            rad_setup=rad_setup,
+            previous_spin_temp=prev["spin_temp"],
+        )
+    with pytest.raises(
+        ValueError, match="Below Z_HEAT_MAX you must specify the previous_spin_temp"
+    ):
+        p21c.compute_spin_temperature(
+            initial_conditions=ic,
+            perturbed_field=curr["perturbed_field"],
+            radiation_fields=curr["radiation_fields"],
+        )
+
+
+def test_eulerian_emissivity_fields_without_ics(perturbed_field):
+    """Test that Eulerian source models do not need the initial conditions."""
+    emissivity_fields = p21c.compute_emissivity_fields(
+        redshift=perturbed_field.redshift, perturbed_field=perturbed_field
+    )
+    assert emissivity_fields.is_computed
+
+
+@pytest.mark.parametrize("lya_multiple_scattering", [False, True])
+@pytest.mark.parametrize("use_mcgs", [False, True])
+def test_radiation_fields_with_zero_sfr(
+    default_input_struct_ts, redshift, use_mcgs, lya_multiple_scattering
+):
+    """Test compute_radiation_fields with zero sfr boxes."""
+    inputs = default_input_struct_ts.evolve_input_structs(
+        USE_MCGS=use_mcgs,
+        RECOMB_MODEL="inhomogeneous",
+        R_BUBBLE_MAX=50.0,
+        LYA_MULTIPLE_SCATTERING=lya_multiple_scattering,
+        V_CB_MODEL="FLUCTS" if use_mcgs else "NONE",
+        POWER_SPECTRUM="CLASS" if use_mcgs else "EH",
+        K_MAX_FOR_CLASS=1.0,
+        M_TURN_STELLAR_FEEDBACK=(
+            5.0
+            if use_mcgs
+            else default_input_struct_ts.astro_params.M_TURN_STELLAR_FEEDBACK
+        ),
+    )
+
+    emissivity_fields1 = EmissivityFields.new(redshift=redshift + 1, inputs=inputs)
+    emissivity_fields2 = EmissivityFields.new(redshift=redshift, inputs=inputs)
+
+    # This is needed because the input arrays must be in a computed state.
+    fields = ["sfrd_acg", "xray_emissivity"]
+    if use_mcgs:
+        fields += ["sfrd_mcg", "log10_mturn_mcg_ave"]
+    shape = emissivity_fields1.arrays["sfrd_acg"].shape
+    array = (
+        Array(shape=shape, dtype=np.float32)
+        .initialize()
+        .with_value(val=np.zeros(shape))
+    )
+    for emissivity_fields in [emissivity_fields1, emissivity_fields2]:
+        for name in fields:
+            setattr(emissivity_fields, name, array.computed())
+        if use_mcgs:
+            emissivity_fields.log10_mturn_mcg_ave = 5.0
+
+    radiation_fields = p21c.compute_radiation_fields(
+        emissivity_fields_list=[emissivity_fields1, emissivity_fields2],
+        redshift=redshift,
+    )
+
+    output_fields = [
+        "xray_heating_rate",
+        "xray_ionization_rate",
+        "xray_lya_flux",
+        "lya_flux_continuum",
+        "lya_flux_injected",
+    ]
+    if use_mcgs:
+        output_fields += [
+            "lyw_flux",
+        ]
+
+    for field in output_fields:
+        assert np.all(getattr(radiation_fields, field) == 0.0)

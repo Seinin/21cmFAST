@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Self, get_args
 
 import attrs
+import deprecation
 import h5py
 import numpy as np
 from rich import progress as prg
@@ -16,18 +17,19 @@ from rich.progress import Progress
 from .. import __version__
 from ..c_21cmfast import lib
 from ..io import h5
+from ..io._compat import current_struct_name
 from ..io.caching import CacheConfig, OutputCache, RunCache
 from ..rsds import apply_rsds, include_dvdr_in_tau21
-from ..wrapper.arrays import Array
 from ..wrapper.inputs import InputParameters
 from ..wrapper.outputs import (
     BrightnessTemp,
-    HaloBox,
+    EmissivityFields,
     HaloCatalog,
     InitialConditions,
     IonizedBox,
     OutputStruct,
     PerturbedField,
+    RadiationFieldsSetup,
     TsBox,
 )
 from ..wrapper.photoncons import _get_photon_nonconservation_data, setup_photon_cons
@@ -73,13 +75,15 @@ class Coeval:
     brightness_temperature: BrightnessTemp = attrs.field(
         validator=attrs.validators.instance_of(BrightnessTemp)
     )
-    ts_box: TsBox = attrs.field(
+    ts_box: TsBox | None = attrs.field(
         default=None,
         validator=attrs.validators.optional(attrs.validators.instance_of(TsBox)),
     )
-    halobox: HaloBox = attrs.field(
+    emissivity_fields: EmissivityFields | None = attrs.field(
         default=None,
-        validator=attrs.validators.optional(attrs.validators.instance_of(HaloBox)),
+        validator=attrs.validators.optional(
+            attrs.validators.instance_of(EmissivityFields)
+        ),
     )
     photon_nonconservation_data: dict = attrs.field(factory=dict)
 
@@ -133,16 +137,18 @@ class Coeval:
         }
 
     @classmethod
-    def get_fields(cls, ignore_structs: tuple[str] = ()) -> list[str]:
+    def get_fields(cls, ignore_structs: tuple[str, ...] = ()) -> list[str]:
         """Obtain a list of name of simulation boxes saved in the Coeval object."""
         output_structs = []
         for fld in attrs.fields(cls):
             if fld.name in ignore_structs:
                 continue
 
-            if issubclass(fld.type, OutputStruct):
-                output_structs.append(fld.type)
-            else:
+            try:
+                if issubclass(fld.type, OutputStruct):
+                    output_structs.append(fld.type)
+            except TypeError:
+                # type is not a class, could be a Union
                 args = get_args(fld.type)
                 for k in args:
                     if issubclass(k, OutputStruct):
@@ -151,9 +157,7 @@ class Coeval:
 
         pointer_fields = []
         for struct in output_structs:
-            pointer_fields += [
-                k for k, v in attrs.fields_dict(struct).items() if v.type == Array
-            ]
+            pointer_fields += list(struct._array_field_names)
 
         return pointer_fields
 
@@ -196,6 +200,45 @@ class Coeval:
     def random_seed(self):
         """Random seed shared by all datasets."""
         return self.inputs.random_seed
+
+    @property
+    def halobox(self) -> EmissivityFields | None:
+        """A deprecated property that returns the EmissivityFields object as a HaloBox."""
+        warnings.warn(
+            deprecation.DeprecatedWarning(
+                "halobox",
+                deprecated_in="4.3.0",
+                removed_in="5.0.0",
+                details=(
+                    "halobox is deprecated and will be removed in a future version. "
+                    "Please use emissivity_fields instead."
+                ),
+            ),
+            stacklevel=2,
+        )
+        return self.emissivity_fields
+
+    def prepare_for_next_snapshot(
+        self,
+        keepset: Sequence[str] | None = None,
+        force: bool = False,
+    ):
+        """Purge intermediate computational fields to save memory.
+
+        Purges all output structs except those specified in `keep`.
+
+        Parameters
+        ----------
+        keep : list[str], optional
+            Names of structs to keep (not purge).
+        force : bool
+            Force purge even if not saved to disk.
+        """
+        keepset = set(keepset or [])
+
+        for name, struct in self.output_structs.items():
+            if name not in keepset and struct is not None:
+                struct.purge(force=force)
 
     def save(self, path: str | Path, clobber=False):
         """Save the Coeval object to disk."""
@@ -360,7 +403,22 @@ class Coeval:
             raise FileExistsError(f"The file {path} does not exist!")
 
         selfdict = attrs.fields_dict(cls)
-        type_to_name = {v.type.__name__: k for k, v in selfdict.items()}
+
+        type_to_name = {}
+        for k, v in selfdict.items():
+            # Try direct __name__ first (simple, non-generic types)
+            try:
+                if issubclass(v.type, OutputStruct):
+                    type_to_name[v.type.__name__] = k
+            except TypeError:
+                # v.type is a generic alias (e.g. TsBox | None) — check args
+                for arg in get_args(v.type):
+                    try:
+                        if issubclass(arg, OutputStruct):
+                            type_to_name[arg.__name__] = k
+                            break
+                    except TypeError:
+                        continue  # arg is itself a generic alias, skip
 
         with h5py.File(path, "r") as fl:
             if not fl.attrs.get("coeval", False):
@@ -372,10 +430,18 @@ class Coeval:
             photoncons = {k: v[...] for k, v in grp.items()}
             keys.remove("photon_nonconservation_data")
 
-            kwargs = {
-                type_to_name[k]: h5.read_output_struct(path, struct=k, safe=safe)
-                for k in keys
-            }
+            kwargs = {}
+            for k in keys:
+                # Files written by older versions may use older names of the structs.
+                name = current_struct_name(k)
+                if name not in type_to_name:
+                    raise ValueError(
+                        f"HDF5 group '{k}' in {path} does not correspond to any "
+                        f"known OutputStruct field on {cls.__name__}."
+                    )
+                kwargs[type_to_name[name]] = h5.read_output_struct(
+                    path, struct=k, safe=safe
+                )
             return cls(photon_nonconservation_data=photoncons, **kwargs)
 
     def __eq__(self, other):
@@ -394,7 +460,6 @@ def evolve_halos(
     initial_conditions: InitialConditions,
     cache: OutputCache,
     regenerate: bool,
-    free_cosmo_tables: bool,
     progressbar: bool = False,
 ):
     """
@@ -443,7 +508,6 @@ def evolve_halos(
         "initial_conditions": initial_conditions,
         "cache": cache,
         "regenerate": regenerate,
-        "free_cosmo_tables": free_cosmo_tables,
     }
     halos_desc = None
     with _progressbar(disable=not progressbar) as _progbar:
@@ -478,12 +542,11 @@ def evolve_halos(
 def generate_coeval(
     *,
     inputs: InputParameters | None = None,
-    out_redshifts: float | tuple[float] = (),
+    out_redshifts: float | tuple[float, ...] = (),
     regenerate: bool | None = None,
     write: CacheConfig | bool = True,
     cache: OutputCache | None = None,
     initial_conditions: InitialConditions | None = None,
-    cleanup: bool = True,
     progressbar: bool = False,
 ):
     r"""
@@ -532,12 +595,6 @@ def generate_coeval(
         If given, use these intial conditions as a basis for computing the other
         fields, instead of re-computing the ICs. If this is defined, the ``inputs`` do
         not need to be defined (but can be, in order to overwrite the ``node_redshifts``).
-    cleanup : bool, optional
-        A flag to specify whether the C routine cleans up its memory before returning.
-        Typically, if `spin_temperature` is called directly, you will want this to be
-        true, as if the next box to be calculated has different shape, errors will occur
-        if memory is not cleaned. Note that internally, this is set to False until the
-        last iteration.
     progressbar: bool, optional
         If True, a progress bar will be displayed throughout the simulation. Defaults to False.
 
@@ -560,7 +617,10 @@ def generate_coeval(
     if not out_redshifts and not inputs.node_redshifts:
         raise ValueError("out_redshifts must be given if inputs has no node redshifts")
 
-    iokw = {"regenerate": regenerate, "cache": cache, "free_cosmo_tables": False}
+    iokw = {
+        "regenerate": regenerate,
+        "cache": cache,
+    }
 
     if not hasattr(out_redshifts, "__len__"):
         out_redshifts = [out_redshifts]
@@ -603,9 +663,12 @@ def generate_coeval(
         regenerate=regenerate,
         minimum_node=first_out_node,
     )
+
     # convert node_redshift index to all_redshift index
     if idx > 0:
         idx = np.argmin(np.fabs(np.array(all_redshifts) - inputs.node_redshifts[idx]))
+
+    prev_coeval = None
 
     for _, coeval in _redshift_loop_generator(  # noqa: B020
         inputs=inputs,
@@ -615,7 +678,6 @@ def generate_coeval(
         perturbed_field=perturbed_field,
         halofield_list=halofield_list,
         write=write,
-        cleanup=cleanup,
         progressbar=progressbar,
         iokw=iokw,
         init_coeval=coeval,
@@ -623,10 +685,19 @@ def generate_coeval(
     ):
         yield coeval, coeval.redshift in out_redshifts
 
+        # Purge the previous coeval after we're done with it
+        # Note: we do not attempt to purge emissivity_fields from prev_coeval, since it used in compute_radiation_fields.
+        #       emissivity_fields are ultimately purged in emissivity_fields.prepare_for_next_snapshot().
+        #       Meanwhile, unnecessary fields from initial_conditions were removed via prepare_for_perturb and prepare_for_spin_temp
+        if prev_coeval is not None and prev_coeval.redshift not in out_redshifts:
+            prev_coeval.prepare_for_next_snapshot(
+                keepset=["initial_conditions", "emissivity_fields"], force=True
+            )
+
+        prev_coeval = coeval
+
     if lib.photon_cons_allocated:
         lib.FreePhotonConsMemory()
-
-    lib.Free_cosmo_tables_global()
 
 
 def run_coeval(**kwargs) -> list[Coeval]:
@@ -681,7 +752,7 @@ def _obtain_starting_point_for_scrolling(
             ionized_box=outputs["IonizedBox"],
             brightness_temperature=outputs["BrightnessTemp"],
             ts_box=outputs.get("TsBox", None),
-            halobox=outputs.get("Halobox", None),
+            emissivity_fields=outputs.get("EmissivityFields", None),
             photon_nonconservation_data=photon_nonconservation_data,
         )
     else:
@@ -696,7 +767,6 @@ def _redshift_loop_generator(
     halofield_list: list[HaloCatalog],
     write: CacheConfig,
     iokw: dict,
-    cleanup: bool,
     progressbar: bool,
     photon_nonconservation_data: dict,
     start_idx: int = 0,
@@ -706,15 +776,24 @@ def _redshift_loop_generator(
         write = CacheConfig()
 
     # Iterate through redshift from top to bottom
-    hbox_arr = []
+    emissivity_fields_list = []
+
+    # If a cache is provided, check if we can resume from a previous run
+    resume_cache = None
+    if iokw.get("cache") is not None:
+        resume_cache = RunCache.from_inputs(inputs, iokw["cache"])
 
     prev_coeval = init_coeval
     this_coeval = None
 
-    this_halobox = None
+    this_emissivity_fields = None
     this_spin_temp = None
     this_halofield = None
-    this_xraysource = None
+    if inputs.astro_options.USE_TS_FLUCT:
+        this_rad_setup = RadiationFieldsSetup.new(redshift=-1.0, inputs=inputs)
+        # For efficiency, allocate memory once per simulation
+        this_rad_setup._init_arrays()
+        this_rad_setup.dummy = True
 
     kw = {
         **iokw,
@@ -731,47 +810,82 @@ def _redshift_loop_generator(
                     f"Computing Redshift {z} ({iz + 1}/{len(all_redshifts)}) iterations."
                 )
             if iz < start_idx:
+                if resume_cache is not None and z in inputs.node_redshifts:
+                    cached_emissivity_fields = resume_cache.get_output_struct_at_z(
+                        "EmissivityFields", z=z
+                    )
+                    emissivity_fields_list.append(cached_emissivity_fields)
                 continue
 
             this_perturbed_field = perturbed_field[iz]
             this_perturbed_field.load_all()
 
-            if inputs.matter_options.lagrangian_source_grid:
-                if inputs.matter_options.has_discrete_halos:
-                    this_halofield = halofield_list[iz]
-                    this_halofield.load_all()
-                this_halobox = sf.compute_halo_grid(
-                    inputs=inputs,
-                    halo_catalog=this_halofield,
-                    redshift=z,
-                    previous_ionize_box=getattr(prev_coeval, "ionized_box", None),
-                    previous_spin_temp=getattr(prev_coeval, "ts_box", None),
-                    write=write.halobox,
-                    **kw,
-                )
+            if inputs.matter_options.has_discrete_halos:
+                this_halofield = halofield_list[iz]
+                this_halofield.load_all()
+            this_emissivity_fields = sf.compute_emissivity_fields(
+                inputs=inputs,
+                halo_catalog=this_halofield,
+                redshift=z,
+                perturbed_field=this_perturbed_field,
+                previous_ionize_box=getattr(prev_coeval, "ionized_box", None),
+                previous_spin_temp=getattr(prev_coeval, "ts_box", None),
+                write=write.emissivity_fields,
+                **kw,
+            )
 
             if inputs.astro_options.USE_TS_FLUCT:
-                if inputs.matter_options.lagrangian_source_grid:
-                    # append the halo redshift array so we have all halo boxes [z,zmax]
-                    this_xraysource = sf.compute_xray_source_field(
+                # No need to compute radiation fields if we have cached spin temperature
+                # and the user does not want to write radiation fields to cache
+                ts_cached = (
+                    resume_cache is not None
+                    and not iokw.get("regenerate")
+                    and z in resume_cache.TsBox
+                    and resume_cache.TsBox[z].exists()
+                )
+                skip_radfields = ts_cached and not write.radiation_fields
+
+                this_radiation_fields = None
+
+                if not skip_radfields and z <= inputs.simulation_options.Z_HEAT_MAX:
+                    this_rad_setup = sf.setup_radiation_fields(
                         redshift=z,
-                        hboxes=[*hbox_arr, this_halobox],
-                        write=write.xray_source_box,
-                        **kw,
+                        emissivity_fields_list=[
+                            *emissivity_fields_list,
+                            this_emissivity_fields,
+                        ],
+                        previous_spin_temp=getattr(prev_coeval, "ts_box", None),
+                        previous_rad_setup=this_rad_setup,
+                    )
+                    this_radiation_fields = sf.compute_radiation_fields(
+                        redshift=z,
+                        emissivity_fields_list=[
+                            *emissivity_fields_list,
+                            this_emissivity_fields,
+                        ],
+                        previous_ionize_box=getattr(prev_coeval, "ionized_box", None),
+                        previous_spin_temp=getattr(prev_coeval, "ts_box", None),
+                        perturbed_field=this_perturbed_field,
+                        rad_setup=this_rad_setup,
+                        write=write.radiation_fields,
+                        **iokw,
                     )
 
                 this_spin_temp = sf.compute_spin_temperature(
                     inputs=inputs,
                     previous_spin_temp=getattr(prev_coeval, "ts_box", None),
                     perturbed_field=this_perturbed_field,
-                    xray_source_box=this_xraysource,
+                    radiation_fields=this_radiation_fields,
                     write=write.spin_temp,
                     **kw,
-                    cleanup=(cleanup and z == all_redshifts[-1]),
                 )
-                # Purge XraySourceBox because it's enormous
-                if inputs.matter_options.lagrangian_source_grid:
-                    this_xraysource.purge(force=True)
+                # Purge RadiationFields because it's enormous
+                # TODO: now that RadiationFields (formerly known as XraySourceBox) does not contain 4D arrays anymore,
+                #       it is not as huge as it was before, but it does contain some extra boxes that are no longer required
+                #       once the spin temperature is computed. These boxes however contain some interesting quantities (radiation fields!),
+                #       we should consider keeping them, but probably as part of working on https://github.com/21cmfast/21cmFAST/issues/642
+                if this_radiation_fields is not None:
+                    this_radiation_fields.purge(force=True)
 
             this_ionized_box = sf.compute_ionization_field(
                 inputs=inputs,
@@ -779,7 +893,7 @@ def _redshift_loop_generator(
                 perturbed_field=this_perturbed_field,
                 # perturb field *not* interpolated here.
                 previous_perturbed_field=getattr(prev_coeval, "perturbed_field", None),
-                halobox=this_halobox,
+                emissivity_fields=this_emissivity_fields,
                 spin_temp=this_spin_temp,
                 write=write.ionized_box,
                 **kw,
@@ -803,23 +917,19 @@ def _redshift_loop_generator(
                 ionized_box=this_ionized_box,
                 brightness_temperature=this_bt,
                 ts_box=this_spin_temp,
-                halobox=this_halobox,
+                emissivity_fields=this_emissivity_fields,
                 photon_nonconservation_data=photon_nonconservation_data,
             )
 
-            # We purge previous fields and those we no longer need
-            if prev_coeval is not None:
-                if (
-                    inputs.simulation_options.HII_DIM > 1
-                ):  # No need to purge if we have just one cell
-                    prev_coeval.perturbed_field.purge()
-                if (
-                    inputs.matter_options.lagrangian_source_grid
-                    and write.halobox
-                    and iz + 1 < len(all_redshifts)
-                ):
-                    for hbox in hbox_arr:
-                        hbox.prepare_for_next_snapshot(next_z=all_redshifts[iz + 1])
+            if (
+                prev_coeval is not None
+                and write.emissivity_fields
+                and iz + 1 < len(all_redshifts)
+            ):
+                for emissivity_fields in emissivity_fields_list:
+                    emissivity_fields.prepare_for_next_snapshot(
+                        next_z=all_redshifts[iz + 1]
+                    )
 
             if this_halofield is not None:
                 this_halofield.purge()
@@ -828,10 +938,14 @@ def _redshift_loop_generator(
                 # Only evolve on the node_redshifts, not any redshifts in-between
                 # that the user might care about.
                 prev_coeval = this_coeval
-                hbox_arr += [this_halobox]
+                emissivity_fields_list += [this_emissivity_fields]
 
             # yield before the cleanup, so we can get at the fields before they are purged
             yield iz, this_coeval
+
+    # Purge the radiation fields setup once we scrolled through all redshifts
+    if inputs.astro_options.USE_TS_FLUCT:
+        this_rad_setup.purge(force=True)
 
 
 def _setup_ics_and_pfs_for_scrolling(
@@ -851,9 +965,28 @@ def _setup_ics_and_pfs_for_scrolling(
             **iokw,
         )
 
+    # Only enter the loop if there is something to calculate.
+    # If the cache is already complete, we can skip the loop entirely and just read the cached boxes.
+    resume_cache = None
+    if iokw.get("cache") is not None and not iokw.get("regenerate"):
+        resume_cache = RunCache.from_inputs(inputs, iokw["cache"])
+
+    def _is_z_already_cached(z: float) -> bool:
+        try:
+            return resume_cache.is_complete_at(z=z)
+        except KeyError:
+            # z isn't one of inputs.node_redshifts (e.g. a user-requested
+            # out_redshift off the node grid), so RunCache can't tell us --
+            # be conservative and assume it needs computing.
+            return False
+
+    batch_already_cached = resume_cache is not None and all(
+        _is_z_already_cached(z) for z in all_redshifts
+    )
+
     # We can go ahead and purge some of the stuff in the initial_conditions, but only if
     # it is cached -- otherwise we could be losing information.
-    if write.initial_conditions:
+    if write.initial_conditions and not batch_already_cached:
         initial_conditions.prepare_for_perturb()
     kw = {
         "initial_conditions": initial_conditions,
@@ -878,10 +1011,7 @@ def _setup_ics_and_pfs_for_scrolling(
             f"to a value lower than z = {np.amin(all_redshifts)}."
         )
 
-    # Get all the perturb boxes early. We need to get the perturb at every
-    # redshift.
     perturbed_field = []
-
     with _progressbar(disable=not progressbar) as _progbar:
         for z in _progbar.track(all_redshifts, description="Perturbing Matter Fields"):
             p = sf.perturb_field(
@@ -902,8 +1032,9 @@ def _setup_ics_and_pfs_for_scrolling(
         progressbar=progressbar,
         **kw,
     )
+
     # Now we can purge initial_conditions further.
-    if write.initial_conditions:
+    if write.initial_conditions and not batch_already_cached:
         initial_conditions.prepare_for_spin_temp()
 
     return (
@@ -921,7 +1052,7 @@ def _get_required_redshifts_coeval(
     # Turn into a set so that exact matching user-set redshift
     # don't double-up with scrolling ones.
     if (
-        (inputs.astro_options.USE_TS_FLUCT or inputs.astro_options.INHOMO_RECO)
+        inputs.evolution_required
         and user_redshifts
         and min(inputs.node_redshifts) > min(user_redshifts)
     ):
