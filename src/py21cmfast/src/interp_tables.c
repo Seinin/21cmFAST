@@ -1144,7 +1144,7 @@ double evaluate_nion_conditional_acg(double delta, double log10_mturn_acg, doubl
     if (uses_hmf_interpolation(matter_options_global->USE_INTERPOLATION_TABLES)) {
         if (astro_options_global->USE_REIONIZATION_PHOTOHEATING_FEEDBACK &&
             source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL))
-            return exp(EvaluateRGTable2D_f(delta, log10_mturn_acg, table));
+            return exp(EvaluateRGTable2D_f(delta, log10_mturn_acg, table));//加了一个log10质量的维度
         return exp(EvaluateRGTable1D_f(delta, &Nion_conditional_table1D_acg));
     }
 
@@ -1159,7 +1159,7 @@ double evaluate_nion_conditional_mcg(double delta, double log10_mturn_acg, doubl
     // MCGs cannot form if the ACG turnover mass is above the atomic cooling threshold
     // (the multiplication by 1.001 is to avoid floating point issues)
     if (pow(10., log10_mturn_acg) > sc->atomic_cooling_threshold * 1.001) {
-        return 0.;
+        return 0.;//??????
     }
 
     RGTable2D_f *table = prev ? &Nion_conditional_table2D_mcg_prev : &Nion_conditional_table2D_mcg;

@@ -307,3 +307,57 @@ function largeFileReason(bytes, totalLines) {
   }
   return reasons.length ? reasons.join('；') : null
 }
+
+/**
+ * 找出某个符号在一个文件里**出现的所有行**（1 起）。
+ *
+ * 给「按参数定位」用：参数名是代码里的标识符（`OMm`、`KEEP_3D_VELOCITIES`），
+ * 所以按**词边界**匹配，避免 `OMm` 命中 `OMmega` 这类前缀；带非标识符字符的写法
+ * （`OMm/OMb`、`P(k)`）退化成子串匹配——那些本来就不是一个词。
+ *
+ * 只回行号，不回正文：正文由预览抽屉按段取，省一遍传输。
+ */
+export async function findCodeOccurrences(file, term, from, to) {
+  const abs = resolveCodePath(file)
+  if (!abs) throw Object.assign(new Error('非法的源码路径'), { status: 400 })
+  const needle = String(term ?? '').trim()
+  if (!needle) throw Object.assign(new Error('缺少 q 参数'), { status: 400 })
+
+  const raw = await fs.readFile(abs, 'utf8').catch(() => {
+    throw Object.assign(new Error(`未找到源码文件：${file}`), { status: 404 })
+  })
+  const all = raw.split(/\r?\n/)
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const isIdentifier = /^[A-Za-z_][A-Za-z0-9_]*$/.test(needle)
+  const pattern = isIdentifier
+    ? new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`)
+    : new RegExp(escaped)
+
+  /**
+   * 只在**这一段代码区间**里找：模块挂的是"哪几行算这件事"，
+   * 参数定位就该在这几行里回答"出现在哪"，而不是在整个文件里翻。
+   * 没给区间（或者区间非法）时才退回整文件。
+   */
+  const start = Number(from)
+  const stop = Number(to)
+  const bounded =
+    Number.isFinite(start) && start > 0
+      ? { from: Math.max(1, Math.floor(start)), to: Number.isFinite(stop) && stop >= start ? Math.floor(stop) : all.length }
+      : null
+
+  const lines = []
+  all.forEach((text, index) => {
+    const n = index + 1
+    if (bounded && (n < bounded.from || n > bounded.to)) return
+    if (pattern.test(text)) lines.push(n)
+  })
+
+  return {
+    file: toCodePath(abs),
+    term: needle,
+    total: lines.length,
+    totalLines: all.length,
+    range: bounded,
+    lines,
+  }
+}

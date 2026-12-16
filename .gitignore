@@ -94,6 +94,9 @@ math-mcp/
 # --- 本地参考正文（数密度按需自备，不入库）---
 docs/论文/
 
+# 文档删除的回收站：留在本地可恢复，不必进仓库
+docs/.trash/
+
 # --- 写前备份与生成的大体积动画 ---
 *.bak-*
 scripts/anim_interp_tables.gif

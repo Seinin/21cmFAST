@@ -338,7 +338,7 @@ void get_cell_integrals(double dens, double M_min, double M_max, double l10_mtur
     // take advantage of it (in move_integral_emissivities in map_mass.c)
 
     // If the user is interested in extra fields, we also compute them
-    if (config_settings.EXTRA_EMISSIVITY_FIELDS) {
+    if (config_settings.EXTRA_EMISSIVITY_FIELDS) {//中间结果
         double cell_volume = M_cell / (RHOcrit * cosmo_params_global->OMm);
         properties->halo_number = evaluate_nhalo_conditional(dens, growth_z, log(M_min), log(M_max),
                                                              M_cell, sigma_cell, dens) *
@@ -501,14 +501,14 @@ int add_integral_contribution(double M_min, double M_max, InitialConditions *ini
         // The SFRD integration might be need even without computing the spin temperature,
         // since the stellar mass density is proportional to the SFRD for the mass-dependent source
         // model
-        if (astro_options_global->USE_TS_FLUCT ||
+        if (astro_options_global->USE_TS_FLUCT ||//SFRD通过X射线影响Tk，从而影响Ts
             (config_settings.EXTRA_EMISSIVITY_FIELDS &&
-             source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL))) {
-            initialize_sfrd_conditional_tables(ev_consts->redshift, min_density, max_density, M_min,
+             source_model_is_mass_dependent(matter_options_global->SOURCE_MODEL))) {//第二个条件见line350-363，353和362明确引用了sfrd
+                            initialize_sfrd_conditional_tables(ev_consts->redshift, min_density, max_density, M_min,
                                                M_max, M_cell, ev_consts);
         }
 
-        if (astro_options_global->USE_TS_FLUCT && astro_options_global->USE_METALLICITY) {
+        if (astro_options_global->USE_TS_FLUCT && astro_options_global->USE_METALLICITY) {//METALLICITY为1则不可以复用sfrd表，此时被积函数和
             initialize_xray_emissivity_conditional_tables(
                 ev_consts->redshift, min_density, max_density, M_min, M_max, M_cell, ev_consts);
         }
@@ -524,7 +524,7 @@ int add_integral_contribution(double M_min, double M_max, InitialConditions *ini
     move_integral_emissivities(ev_consts->redshift, dens_pointer, grid_dim, vel_pointers,
                                vel_pointers_2LPT, grid_dim, emissivity_fields, out_dim, M_min,
                                M_max, log10_mturn_acg_grid, log10_mturn_mcg_grid, ev_consts);
-
+        //以下全是log
     LOG_ULTRA_DEBUG("Cell 0 Totals: NI: %.2e", emissivity_fields->n_ion[0]);
     if (source_model_uses_lagrangian_grids(matter_options_global->SOURCE_MODEL) &&
         uses_recombination(astro_options_global->RECOMB_MODEL)) {
@@ -598,7 +598,7 @@ void get_log10_turnovers(InitialConditions *ini_boxes, TsBox *previous_spin_temp
     // fluctuating turnover mass at every cell. The mean of the log10 of these turnover mass
     // fields is then computed from averaging over the box
     if (astro_options_global->USE_MCGS ||
-        astro_options_global->USE_REIONIZATION_PHOTOHEATING_FEEDBACK) {
+        astro_options_global->USE_REIONIZATION_PHOTOHEATING_FEEDBACK) {//使用minihalo或者自定义了积分质量下限
 #pragma omp parallel num_threads(simulation_options_global->N_THREADS)
         {
             index_huge i;
@@ -610,12 +610,12 @@ void get_log10_turnovers(InitialConditions *ini_boxes, TsBox *previous_spin_temp
 #pragma omp for reduction(+ : log10_mturn_acg_avg, log10_mturn_mcg_avg)
             for (i = 0; i < HII_TOT_NUM_PIXELS; i++) {
                 if (matter_options_global->V_CB_MODEL == V_CB_MODEL_FLUCTS &&
-                    astro_options_global->USE_MCGS) {
-                    curr_vcb = ini_boxes->lowres_vcb[i];
+                    astro_options_global->USE_MCGS) {//Vcb只作用于MCG
+                    curr_vcb = ini_boxes->lowres_vcb[i]; 
                 }
                 if (consts->redshift < simulation_options_global->Z_HEAT_MAX) {
                     if (astro_options_global->USE_MCGS) {
-                        J21_val = previous_spin_temp->J_21_LW[i];
+                        J21_val = previous_spin_temp->J_21_LW[i];;//LW反馈只对MINIHALO作用
                     }
                     if (astro_options_global->USE_REIONIZATION_PHOTOHEATING_FEEDBACK) {
                         Gamma12_val = previous_ionize_box->ionisation_rate_G12[i];
@@ -756,7 +756,7 @@ int ComputeEmissivityFields(double redshift, InitialConditions *ini_boxes,
         }
 
         ScalingConstants consts;
-        set_scaling_constants(redshift, &consts, true);
+        set_scaling_constants(redshift, &consts, true);//这个函数本身不重要，内部的constants和幂律如何嵌入到下游的过程很重要
 
         LOG_DEBUG("Gridding %llu halos...", halos->n_halos);
 
@@ -780,14 +780,14 @@ int ComputeEmissivityFields(double redshift, InitialConditions *ini_boxes,
         emissivity_fields->log10_mturn_mcg_ave = log10_mturn_averages[1];
         if (source_model_uses_sampled_halos(matter_options_global->SOURCE_MODEL)) {
             sum_halos_onto_grid(redshift, ini_boxes, halos, log10_mturn_acg_grid,
-                                log10_mturn_mcg_grid, &consts, emissivity_fields);
+                                log10_mturn_mcg_grid, &consts, emissivity_fields);//把晕的贡献摊到格子上
         }
         // set sub-catalogue properties
         if (matter_options_global->SOURCE_MODEL == SOURCE_MODEL_CHMF_SAMPLER) {
             M_max_integral = simulation_options_global->SAMPLER_MIN_MASS;
         } else if (matter_options_global->SOURCE_MODEL == SOURCE_MODEL_DEXM_ESF) {
             M_max_integral = RtoM(physconst.l_factor * simulation_options_global->BOX_LEN /
-                                  simulation_options_global->DIM);
+                                  simulation_options_global->DIM);//最高上限等同于和一个格子同等体积的质量
         } else {
             // NOTE: M_max_integral is irrelevant for SOURCE_MODEL = CONST-ION-EFF
             M_max_integral = M_MAX_INTEGRAL;

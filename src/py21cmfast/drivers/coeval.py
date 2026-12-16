@@ -800,7 +800,7 @@ def _redshift_loop_generator(
         "initial_conditions": initial_conditions,
     }
     with _progressbar(disable=not progressbar) as _progbar:
-        for iz, z in _progbar.track(
+        for iz, z in _progbar.track(#iz是红移的编号，z是红移
             enumerate(all_redshifts),
             description="Evolving Astrophysics",
             total=len(all_redshifts),
@@ -850,7 +850,7 @@ def _redshift_loop_generator(
                 if not skip_radfields and z <= inputs.simulation_options.Z_HEAT_MAX:
                     this_rad_setup = sf.setup_radiation_fields(
                         redshift=z,
-                        emissivity_fields_list=[
+                        emissivity_fields_list=[#
                             *emissivity_fields_list,
                             this_emissivity_fields,
                         ],
@@ -886,7 +886,7 @@ def _redshift_loop_generator(
                 #       we should consider keeping them, but probably as part of working on https://github.com/21cmfast/21cmFAST/issues/642
                 if this_radiation_fields is not None:
                     this_radiation_fields.purge(force=True)
-
+            #USETSFLUCT branch over
             this_ionized_box = sf.compute_ionization_field(
                 inputs=inputs,
                 previous_ionized_box=getattr(prev_coeval, "ionized_box", None),
@@ -1037,7 +1037,7 @@ def _setup_ics_and_pfs_for_scrolling(
     if write.initial_conditions and not batch_already_cached:
         initial_conditions.prepare_for_spin_temp()
 
-    return (
+    return ( 
         initial_conditions,
         perturbed_field,
         halofield_list,

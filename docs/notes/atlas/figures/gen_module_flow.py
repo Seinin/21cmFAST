@@ -15,7 +15,7 @@ codewiki / deepwiki）里没有图论或流程图渲染能力——能渲染的�
   · 画布不放图例     → 线型/读法一律写进 README，画布上只放模块、产物与代码位置；
   · 总览 + 剖分      → 图1 总览；图2、图3 把图1 里某个方框再剖一层；旁支末节不画。
 
-输出：同目录下 fig1..fig4 的 .svg（矢量）与 .png（位图）；归档图（legacy-fig*）落在 legacy/。
+输出：同目录下 fig1..fig5 的 .svg（矢量）与 .png（位图）；归档图（legacy-fig*）落在 legacy/。
 用法：
     python3 docs/notes/atlas/figures/gen_module_flow.py              # 默认四张
     python3 docs/notes/atlas/figures/gen_module_flow.py fig1 fig3    # 只出其中几张
@@ -700,6 +700,197 @@ def fig4() -> None:
 
 
 # ===========================================================================
+# 图 5：总体流程 —— Python 模块 → C 钩子 → 物理量
+# ===========================================================================
+# C 层三种量各一副面孔：
+#   一组切片 = 一个三维场（随红移走就是切片序号在涨）；点纹 = 离散表（晕目录）；素框 = 表 / 谱 / 全局量。
+C_FACE, C_EDGE = "#eceff1", "#546e7a"
+FIELD_FACE, FIELD_EDGE = "#e3f2fd", "#1e88e5"
+CAT_FACE, CAT_EDGE = "#fff8e1", "#ef6c00"
+HOOK_FS = 5.6
+
+
+def _c_glyph(c: Canvas, cx: float, cy: float, w: float, h: float, title: str,
+             body: list[str], kind: str = "plain", fs: float = 6.3, ls: str = "-") -> None:
+    """C 层的一个物理量方框。kind：field=一组切片（三维场）· cat=点纹（离散表）· plain=素框（表/谱）。"""
+    face, edge = {"field": (FIELD_FACE, FIELD_EDGE),
+                  "cat": (CAT_FACE, CAT_EDGE),
+                  "plain": (C_FACE, C_EDGE)}[kind]
+    if kind == "field":
+        for i in (2, 1):  # 背后两张切片：往右上错开，形成"一摞"
+            off = i * 0.85
+            c.ax.add_patch(FancyBboxPatch(
+                (cx - w / 2 + off, cy - h / 2 + off * 0.8), w, h,
+                boxstyle="round,pad=0,rounding_size=0.8", facecolor=FIELD_FACE,
+                edgecolor=FIELD_EDGE, linewidth=0.9, alpha=0.55, linestyle=ls, zorder=2))
+    c.ax.add_patch(FancyBboxPatch(
+        (cx - w / 2, cy - h / 2), w, h,
+        boxstyle="round,pad=0,rounding_size=0.8", facecolor=face, edgecolor=edge,
+        linewidth=1.3, linestyle=ls, zorder=3))
+    if kind == "cat":
+        xs = [cx - w / 2 + 1.1 + ((i * 37) % (w - 2.2)) for i in range(14)]
+        ys = [cy - h / 2 + 0.9 + ((i * 53) % (h - 1.8)) for i in range(14)]
+        c.ax.scatter(xs, ys, s=2.5, color=edge, alpha=0.5, zorder=3.5, linewidths=0)
+    rect = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
+    lines = [title, *body]
+    unit = 1.55 / 7.2
+    heights = [fs * 1.15 * unit * 1.45] + [fs * unit * 1.28] * len(body)
+    total = sum(heights)
+    y = cy + total / 2
+    texts: list[tuple[str, object, float, str]] = [(title, c.ax.text(
+        cx, y - heights[0] / 2, title, ha="center", va="center", fontsize=fs * 1.15,
+        weight="bold", color=INK, zorder=4), fs * 1.15, "bold")]
+    for i, line in enumerate(body):
+        y -= heights[i]
+        texts.append((line, c.ax.text(
+            cx, y - heights[i + 1] / 2, line, ha="center", va="center", fontsize=fs,
+            color=INK if i == 0 else "#455a64", zorder=4), fs, "normal"))
+    c._rects.append((title, rect))
+    for label, artist, size, weight in texts:
+        c._box_texts.append((f"{title}〔{label}〕", rect, artist))
+
+
+def edge_of(kind: str) -> str:
+    return {"field": FIELD_EDGE, "cat": CAT_EDGE, "plain": C_EDGE}[kind]
+
+
+def fig5() -> None:
+    """总体流程：上排 Python 模块按执行顺序排开，每个模块底下一条弯钩指向它经 cffi
+    调用的 C 函数（函数名写在钩上），钩子下面竖列挂着这一钩拿回来的物理量。
+    布局照物理链根图：前五块在红移循环前，后五块在 for 每个红移的循环里。"""
+    c = Canvas(182, 56, "总体流程：Python 模块 → C 钩子 → 物理量")
+    py_cy, py_h, col_w = 46.2, 7.5, 13.6
+    lv1, lv2, lv3 = 32.8, 22.2, 11.8
+    prep_x0, prep_x1 = 2.5, 80.3
+    loop_x0, loop_x1 = 82.7, 160.5
+
+    # 入口与实现都在、但当前驱动没走到的列：框、钩、量框一律画虚线，量框里写明状态
+    DORMANT = {"PerturbedHaloCatalog"}  # 上游 v4.1.1 也只在 tests 里调（见 README「怎么读图5」）
+
+    # 列定义：(Python 方框标题, 代码位置, 钩子上的 C 函数, [(量标题, [正文], 画法)], 属哪段)
+    columns = [
+        ("init_ps", "cfuncs.py:77", "init_ps · cosmology.c", [
+            ("σ(R)、Δ²(k)", ["物质功率谱（表）"], "plain"),
+            ("T(k)", ["物质转移函数（表）"], "plain"),
+        ], "prep"),
+        ("InitialConditions", "outputs.py:508",
+         "ComputeInitialConditions · InitialConditions.c", [
+            ("δ_i(x)", ["线性初始密度场"], "field"),
+            ("v_1LPT(x)", ["一阶拉格朗日位移速度场"], "field"),
+            ("v_2LPT(x)", ["二阶拉格朗日位移速度场"], "field"),
+        ], "prep"),
+        ("PerturbedField", "outputs.py:676",
+         "ComputePerturbedField · PerturbedField.c", [
+            ("δ(x)", ["扰动密度场"], "field"),
+            ("v(x)", ["低分辨速度场"], "field"),
+        ], "prep"),
+        ("HaloCatalog", "outputs.py:766",
+         "ComputeHaloCatalog · HaloCatalog.c", [
+            ("晕目录", ["每个晕的位置与质量"], "cat"),
+            ("dn/dm(M,z)", ["晕质量函数（表）"], "plain"),
+        ], "prep"),
+        ("PerturbedHaloCatalog", "outputs.py:873",
+         "ComputePerturbedHaloCatalog · PerturbedHaloCatalog.c", [
+            ("扰动后的晕目录", ["晕心推到红移 z 的实空间"], "cat"),
+            ("f_star、L_X", ["标度关系给星系属性（表）"], "plain"),
+        ], "prep"),
+        ("HaloBox", "outputs.py:1010", "ComputeHaloBox · HaloBox.c", [
+            ("Ṅ_ion(x,z)", ["逐格点电离光子源场", "X 射线、UV 源场同法", "吃上一红移的 J_21^LW",
+                        "Γ_12、z_reion 改写 M_turn"], "field"),
+        ], "loop"),
+        ("XraySourceBox", "outputs.py:1158",
+         "UpdateXraySourceBox · SpinTemperatureBox.c", [
+            ("filtered_xray", ["过滤后的 X 射线源场", "逐档回溯累加", "（历史卷积）"], "field"),
+        ], "loop"),
+        ("TsBox", "outputs.py:1249", "ComputeTsBox · SpinTemperatureBox.c", [
+            ("T_K(x,z)", ["气体动力学温度"], "field"),
+            ("T_S(x,z)", ["自旋温度"], "field"),
+            ("J_α(x,z)", ["Ly-α 辐射场与耦合系数"], "field"),
+        ], "loop"),
+        ("IonizedBox", "outputs.py:1379", "ComputeIonizedBox · IonisationBox.c", [
+            ("x_HI(x,z)", ["逐格点中性氢分数场"], "field"),
+            ("z_reion(x)", ["每格点首次被电离的红移"], "field"),
+            ("Γ_12(x,z)", ["光致电离率与复合数"], "field"),
+        ], "loop"),
+        ("BrightnessTemp", "outputs.py:1544",
+         "ComputeBrightnessTemp · BrightnessTemperatureBox.c", [
+            ("δT_b(x,z)", ["21cm 微分亮温"], "field"),
+            ("P_21(k,z)", ["21cm 功率谱（谱）"], "plain"),
+        ], "loop"),
+    ]
+
+    c.group(prep_x0, 40, prep_x1, 54, "循环前备料（微扰场与晕目录按红移各备一份）· coeval.py:837")
+    c.group(loop_x0, 40, loop_x1, 54, "for 每个红移（从高到低）· coeval.py:691")
+    c.ax.text(1.4, py_cy, "Python 层 · 模块", rotation=90, ha="center", va="center",
+              fontsize=7.4, weight="bold", color="#3a3f47")
+    c.ax.text(1.4, 22, "C 层 · 物理量", rotation=90, ha="center", va="center",
+              fontsize=7.4, weight="bold", color="#3a3f47")
+
+    prev_edge: tuple[float, float] | None = None
+    for index, (title, code, hook, quantities, phase) in enumerate(columns):
+        if phase == "prep":
+            x0, x1 = prep_x0 + 2.5, prep_x1 - 2.5
+            kind = "prep"
+        else:
+            x0, x1 = loop_x0 + 2.5, loop_x1 - 2.5
+            kind = "loop"
+        pitch = ((x1 - x0) - col_w) / 4
+        cx = x0 + col_w / 2 + (index % 5) * pitch
+
+        dormant = title in DORMANT
+        c.box(cx, py_cy, col_w, py_h, f"{title}\n{code}", kind=kind, fs=6.0,
+              ls="--" if dormant else "-")
+        if prev_edge is not None:
+            c.arrow(prev_edge, (cx - col_w / 2, py_cy))
+        prev_edge = (cx + col_w / 2, py_cy)
+
+        # 这一列的量：从上往下挂。顶层量上沿伸出钩子，同列各量用短脊线串起来。
+        prev_bottom: float | None = None
+        for j, (q_title, q_body, q_kind) in enumerate(quantities):
+            cy = (lv1, lv2, lv3)[j]
+            h = 9.6 if q_kind == "field" else 7.4
+            lines = list(q_body) + (["（驱动未调用：仅测试）"] if dormant and j == 0 else [])
+            extra = 1.5 if len(lines) >= 3 else 0.0
+            _c_glyph(c, cx, cy, col_w, h + extra, q_title, lines, kind=q_kind,
+                     ls="--" if dormant else "-")
+            if j == 0:
+                c.arrow((cx, cy + (h + extra) / 2), (cx, py_cy - py_h / 2),
+                        rad=0.45 if index % 2 else -0.45, lw=1.7, color="#37474f",
+                        ls="--" if dormant else "-")
+                # 钩子上的函数名：奇偶两行错开，免得相邻两条长名撞上
+                c.text(cx, 41.0 if index % 2 else 39.2, hook, fs=HOOK_FS,
+                       ha="center", color="#455a64", box=True)
+            else:
+                c.arrow((cx, prev_bottom), (cx, cy + h / 2), arrowstyle="-",
+                        color=edge_of(q_kind), lw=1.0)
+            prev_bottom = cy - (h + extra) / 2
+
+    # 出口：循环收成 Coeval / LightCone
+    exit_cx = 171.0
+    c.box(exit_cx, py_cy, 17, 9, "Coeval / LightCone\ndrivers/coeval.py:632\nlightcone.py:691",
+          kind="out", fs=6.8)
+    c.arrow(prev_edge, (exit_cx - 8.5, py_cy))
+
+    # 底部读法（fig4 先例： mini 图例上画布，详细读法归 README）
+    c.ax.add_patch(FancyBboxPatch((10, 1.6), 4.6, 3.4, boxstyle="round,pad=0,rounding_size=0.6",
+                                  facecolor=FIELD_FACE, edgecolor=FIELD_EDGE, linewidth=1.0))
+    c.ax.add_patch(FancyBboxPatch((10.9, 2.5), 4.6, 3.4, boxstyle="round,pad=0,rounding_size=0.6",
+                                  facecolor=FIELD_FACE, edgecolor=FIELD_EDGE, linewidth=0.9, alpha=0.55))
+    c.text(16.6, 3.3, "一组切片 = 一个三维场", fs=6.6)
+    c.ax.add_patch(FancyBboxPatch((40, 1.6), 4.6, 3.4, boxstyle="round,pad=0,rounding_size=0.6",
+                                  facecolor=CAT_FACE, edgecolor=CAT_EDGE, linewidth=1.0))
+    c.ax.scatter([40.9 + (i * 1.1) % 2.8 for i in range(8)],
+                 [2.3 + (i * 0.9) % 2.0 for i in range(8)], s=2.5, color=CAT_EDGE, alpha=0.6, linewidths=0)
+    c.text(46.6, 3.3, "点纹 = 离散表（晕目录）", fs=6.6)
+    c.ax.add_patch(FancyBboxPatch((72, 1.6), 4.6, 3.4, boxstyle="round,pad=0,rounding_size=0.6",
+                                  facecolor=C_FACE, edgecolor=C_EDGE, linewidth=1.0))
+    c.text(78.6, 3.3, "素框 = 表 / 谱 / 全局量", fs=6.6)
+    c.text(100, 3.3, "弯钩 = 模块经 cffi 调用的 C 函数（名写在钩上），钩下一列是这一钩拿回来的量", fs=6.6)
+
+    _finish(c, "fig5-c-quantities")
+
+
+# ===========================================================================
 # 归档图（不再默认生成）：图 A 源模型歧路
 # ===========================================================================
 def legacy_fig3() -> None:
@@ -809,8 +1000,8 @@ def _finish(c: Canvas, stem: str, out_dir: Path | None = None) -> None:
         print("   ⚠", line)
 
 
-# 当前维护：fig1 总览 + 两张剖分图
-FIGURES = {"fig1": fig1, "fig2": fig2, "fig3": fig3, "fig4": fig4}
+# 当前维护：fig1 总览 + 两张剖分图 + fig5 总体流程（Python 模块 → C 钩子 → 物理量）
+FIGURES = {"fig1": fig1, "fig2": fig2, "fig3": fig3, "fig4": fig4, "fig5": fig5}
 # 已归档（不默认生成，显式点名才跑；产物落在 figures/legacy/）
 LEGACY = {"legacy-fig2": legacy_fig2, "legacy-fig3": legacy_fig3, "legacy-fig4": legacy_fig4}
 ALL = {**FIGURES, **LEGACY}

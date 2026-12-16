@@ -4,7 +4,8 @@
 箭头方向 = 调用/依赖。
 
 组织方式是**总览 + 剖分**：**图1** 是主调度链总览（五层、每个模块一格）；**图2、图3** 把图1 里的
-某几个方框再往下剖一层（同一个模块内部的步骤、分支与代码位置）。旁支末节不画。
+某几个方框再往下剖一层（同一个模块内部的步骤、分支与代码位置）；**图5** 换一条读法——不管调度层次，
+只看「每个 Python 模块经哪条 C 钩子拿到哪些物理量」。旁支末节不画。
 
 生成脚本：`gen_module_flow.py`（纯 matplotlib，无额外依赖）。每张图同时给出 **SVG（矢量，放文档）**
 与 **PNG（位图，贴聊天/邮件）**。
@@ -22,6 +23,7 @@
 | `fig2-top-drivers` | **剖分①：三个顶层驱动**——把图1 ② 编排层的三个方框拆开：各自的薄壳与私有前段（红移表怎么定、断点续算、lightconer 校验、单格参数改装…），三者在哪里汇入同一份备料与同一个循环，出口又怎么分道 |
 | `fig3-ics-prep` | **剖分②：备料函数 `_setup_ics_and_pfs_for_scrolling`**——把图1 ③ 的第一格拆开：八步（算或跳过 ICs → 两级裁内存 → 可选校准 → 前置检查 → 微扰场 → 晕目录 → 返回四件套）+ 一处 `raise` 支路 |
 | `fig4-code-structure` | **代码文件结构**（两版面）：上半=主干五层横带，层内文件横排＋真实调用箭头；下半=主干×功能库 **DSM 协同矩阵**（行=层、列=库组，有色格=存在依赖，零交叉线） |
+| `fig5-c-quantities` | **总体流程的另一种读法**：上排 Python 模块按执行顺序排开，每个模块底下一条弯钩 = 它经 cffi 调用的 C 函数（名写在钩上），钩下竖列挂着这一钩拿回来的物理量；前五格在红移循环前备料，后五格在 `for 每个红移` 的循环里 |
 | | 本目录另有**三张归档图**：三条流水线对照、`SOURCE_MODEL` 歧路、`PHOTON_CONS_TYPE` 歧路。它们不在默认出图集合里、产物在 `legacy/`；需要时显式生成（见文末「重新生成」） |
 
 ## 怎么读图1（主调度链）
@@ -114,6 +116,32 @@
 
 判据：**文件自己决定"下一步做什么"的就是主干，只被调用的能力提供者是功能库**。
 
+## 怎么读图5（总体流程：模块 → 钩子 → 物理量）
+
+图1 回答"调度顺序与层次"，图5 回答"**每个 Python 模块经哪条 cffi 钩子从 C 层拿到哪些量**"。
+两张图的方框一一对应（图1 ④ 红移循环里的五步 = 图5 右段五格），读法：
+
+- **上排 = Python 层的模块**：九个封装类（`wrapper/outputs.py` 里各有一个 `_c_compute_function`）
+  加上功率谱初始化（`wrapper/cfuncs.py:77` 的 `init_ps`），末尾是驱动层的装配出口
+  （`drivers/coeval.py:632` / `lightcone.py:691`）。左段五格在红移循环**前**备料
+  （`coeval.py:837`，微扰场与晕目录按红移各备一份），右段五格在 `for 每个红移`（从高到低）
+  的循环里（`coeval.py:691`）——划分与物理链主图的「红移循环前 / 逐红移循环」两段一致。
+- **弯钩 = cffi 调用**：从 C 层的量弯向上方模块，钩上写的是被调的 C 函数与所在文件
+  （与 `wrapper/outputs.py` 里各类的 `_c_compute_function` 逐条对应）。
+- **钩下竖列 = 这一钩拿回来的物理量**，一张一框，竖排 = 同一钩子带回的多个量：
+  **一组切片 = 一个三维场**（红移推进就是切片序号在涨）；**点纹 = 离散表**（晕目录）；
+  **素框 = 表 / 谱 / 全局量**。
+- **虚线的那一格是没接上的入口**：`PerturbedHaloCatalog`（`ComputePerturbedHaloCatalog`，按位移场把
+  晕心从初始坐标搬到目标红移的实空间）入口、结构体与文档串都在，但当前 Python 驱动不走它——
+  `coeval.py` 备料只调 `determine_halo_catalog`（`evolve_halos:390`/`:898`），循环里
+  `compute_halo_grid`（`single_field.py:285`）直接吃 `HaloCatalog`；本仓零调用，上游 v4.1.1 里它
+  只在 `tests/test_singlefield.py` 与 `test_halo_sampler.py` 被调。C 端同样对不上：
+  `ComputeHaloBox`（`HaloBox.c:563`）签名里没有它，坐标直接取 `halo_catalog->halo_coords`（`:714`），
+  而 `convert_halo_props`（`:792`）唯一的调用者是 `ComputePerturbedHaloCatalog`（`PerturbedHaloCatalog.c:137`）。
+- **HaloBox 格里的第三、四行**是物理链主图的两条跨红移回流：上一红移的
+  `J_21^LW`（自旋温度）与 `Γ_12`、`z_reion`（电离场）回到 `ComputeHaloBox` 改写转折质量
+  `M_turn`——图上只写成输入行，不画线（理由同图1：横跨整带的回流线读者无从判断连谁）。
+
 ## 图里**没有**画的东西
 
 这是"主流程"图，不是全集。另外三张（三条流水线对照 / `SOURCE_MODEL` 歧路 / `PHOTON_CONS_TYPE` 歧路）
@@ -188,8 +216,8 @@ flowchart TD
 ## 重新生成
 
 ```bash
-python3 docs/notes/atlas/figures/gen_module_flow.py              # 出当前维护的三张（fig1 / fig2 / fig3）
-python3 docs/notes/atlas/figures/gen_module_flow.py fig1 fig3    # 只出其中几张
+python3 docs/notes/atlas/figures/gen_module_flow.py              # 出当前维护的五张（fig1..fig5）
+python3 docs/notes/atlas/figures/gen_module_flow.py fig1 fig5    # 只出其中几张
 python3 docs/notes/atlas/figures/gen_module_flow.py legacy-fig2  # 归档图（产物落 figures/legacy/）
 ```
 

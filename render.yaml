@@ -1,0 +1,34 @@
+# Render Blueprint：GitHub 一推，服务自动重建。
+#
+# 关键三点，缺一样就会"图没了"：
+#   ① rootDir 指到 Graphify——前端、服务端、种子都在这儿
+#   ② disk 挂 /var/data，且 GRAPHIFY_DATA_DIR 指向它——Render 的容器文件系统是临时的，
+#      不挂盘的话每次部署都会把用户改过的图冲掉，回到仓库里的种子
+#   ③ numInstances 固定 1——协作层把整份图放在进程内存的 Y.Doc 里，多副本会各写各的
+#
+# 首次部署：盘是空的 → 服务启动时从 `Graphify/seed/` 拷一份种子进去；之后不再覆盖。
+
+services:
+  - type: web
+    name: graphify
+    runtime: node
+    # 磁盘只在付费实例上可用（Starter 起）。用 Free 的话数据留不住。
+    plan: starter
+    rootDir: Graphify
+    buildCommand: npm ci && npm run build
+    startCommand: node server/index.mjs
+    healthCheckPath: /healthz
+    numInstances: 1
+    envVars:
+      - key: NODE_VERSION
+        value: '22'
+      # 写入口令：Render 控制台里填，别写进仓库
+      - key: GRAPHIFY_EDIT_TOKEN
+        sync: false
+      # 持久盘挂载点，必须与下面 disk.mountPath 一致
+      - key: GRAPHIFY_DATA_DIR
+        value: /var/data
+    disk:
+      name: graphify-data
+      mountPath: /var/data
+      sizeGB: 1

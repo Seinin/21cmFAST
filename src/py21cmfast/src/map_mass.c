@@ -152,12 +152,12 @@ void move_grid_masses(double redshift, float *dens_pointer, int dens_dim[3], flo
     double boxlen_z = boxlen * simulation_options_global->NON_CUBIC_FACTOR;
     double box_size[3] = {boxlen, boxlen, boxlen_z};
     double dim_ratio_vel = (double)vel_dim[0] / (double)dens_dim[0];
-    double dim_ratio_out = (double)out_dim[0] / (double)dens_dim[0];
+    double dim_ratio_out = (double)out_dim[0] / (double)dens_dim[0];//dendim就是HIDIM，前者或高或低
 
     // Setup IC velocity factors
     double growth_factor = dicke(redshift);
     double displacement_factor_2LPT = -(3.0 / 7.0) * growth_factor * growth_factor;  // 2LPT eq. D8
-
+                        //常系数-3/7，毕竟在高红移处贡献太小
     double init_growth_factor = dicke(simulation_options_global->INITIAL_REDSHIFT);
     double init_displacement_factor_2LPT =
         -(3.0 / 7.0) * init_growth_factor * init_growth_factor;  // 2LPT eq. D8
@@ -186,21 +186,21 @@ void move_grid_masses(double redshift, float *dens_pointer, int dens_dim[3], flo
                     pos[2] = k;
                     resample_index((int[3]){i, j, k}, dim_ratio_vel, ipos);
                     wrap_coord(ipos, vel_dim);
-                    vel_index = grid_index_general(ipos[0], ipos[1], ipos[2], vel_dim);
-                    for (axis = 0; axis < 3; axis++) {
+                    vel_index = grid_index_general(ipos[0], ipos[1], ipos[2], vel_dim);//从高分辨率场的坐标ijk降采样（如果是低分辨率速度场）到低分辨率速度场的坐标存在ipos中
+                    for (axis = 0; axis < 3; axis++) {//固定一个位置对三个方向迭代
                         pos[axis] +=
-                            vel_pointers[axis][vel_index] * velocity_displacement_factor[axis];
+                            vel_pointers[axis][vel_index] * velocity_displacement_factor[axis];//axis方向的位移加上速度乘以D
                         // add 2LPT second order corrections
                         if (matter_options_global->PERTURB_ALGORITHM == PERTURB_ALGORITHM_2LPT) {
                             pos[axis] -= vel_pointers_2LPT[axis][vel_index] *
                                          velocity_displacement_factor_2LPT[axis];
                         }
-                        pos[axis] *= dim_ratio_out;
+                        pos[axis] *= dim_ratio_out;//这个比率在make_density_grid中由PERTURBONHIGHRES开关确定；同上，如果速度场是高分辨率格子则ratio为1，否则为一个大于1的比率
                     }
 
                     // CIC interpolation
                     dens_index = grid_index_general(i, j, k, dens_dim);
-                    curr_dens = 1.0 + dens_pointer[dens_index] * init_growth_factor;
+                    curr_dens = 1.0 + dens_pointer[dens_index] * init_growth_factor;//现在这个L体元的密度涨落
                     do_cic_interpolation(resampled_box, pos, out_dim, curr_dens);
                 }
             }
@@ -303,20 +303,20 @@ void move_integral_emissivities(double redshift, float *dens_pointer, int dens_d
                             pos[axis] *= dim_ratio_out;
                         }
                     }
-
+                    //此时pos存储的是ijk质量元的最终位置
                     if (astro_options_global->USE_REIONIZATION_PHOTOHEATING_FEEDBACK) {
                         l10_mturn_acg = log10_mturn_acg_grid[dens_index];
                     }
                     if (astro_options_global->USE_MCGS) {
-                        l10_mturn_mcg = log10_mturn_mcg_grid[dens_index];
+                        l10_mturn_mcg = log10_mturn_mcg_grid[dens_index];//电离反馈抬高阈值
                     }
 
                     get_cell_integrals(curr_dens, M_min, M_max, l10_mturn_acg, l10_mturn_mcg,
-                                       consts, &properties);
+                                       consts, &properties);//这个积分和位置无关。返回的存在properties中
 
                     // Compute n_ion
                     do_cic_interpolation(emissivity_fields->n_ion, pos, out_dim,
-                                         properties.n_ion * vol_ratio_out);
+                                         properties.n_ion * vol_ratio_out);//这个cic散射一定是在最终的目标网格中做的
 
                     // Compute SFRD (only required for spin temperature calculations)
                     if (astro_options_global->USE_TS_FLUCT) {
@@ -364,7 +364,7 @@ void move_integral_emissivities(double redshift, float *dens_pointer, int dens_d
         // take advantage of it
         if (astro_options_global->USE_TS_FLUCT && !astro_options_global->USE_METALLICITY) {
             emissivity_fields->xray_emissivity[i] =
-                consts->lx_over_sfr_acg * emissivity_fields->sfrd_acg[i];
+                consts->lx_over_sfr_acg * emissivity_fields->sfrd_acg[i];//如果不包含金属丰度，则直接相乘无需积分
             if (astro_options_global->USE_MCGS) {
                 emissivity_fields->xray_emissivity[i] +=
                     consts->lx_over_sfr_mcg * emissivity_fields->sfrd_mcg[i];
@@ -455,7 +455,7 @@ void move_halo_emissivities(double redshift, HaloCatalog *halos, float *vel_poin
                 if (matter_options_global->PERTURB_ALGORITHM == PERTURB_ALGORITHM_2LPT) {
                     pos[axis] -=
                         vel_pointers_2LPT[axis][vel_index] * velocity_displacement_factor_2LPT;
-                }
+                }//这一步是晕的位置漂移
             }
 
             // convert to cell size for the cic

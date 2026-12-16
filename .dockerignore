@@ -1,0 +1,16 @@
+# 构建上下文是仓库根（Graphify/Dockerfile 要读 src/py21cmfast 与 docs/notes）。
+# 只排掉不参与构建的大件；被 Dockerfile COPY 的东西一个都不能排。
+
+.git
+.git/**
+**/node_modules
+Graphify/dist
+Graphify/attic
+Graphify/tmp-doc-stat.mjs
+Graphify/*.log
+Graphify/data/history
+.venv
+**/__pycache__
+**/*.pyc
+*.tgz
+.DS_Store

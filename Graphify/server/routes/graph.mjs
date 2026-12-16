@@ -148,6 +148,27 @@ function pickRefs(refs) {
     .slice(0, 48)
 }
 
+/**
+ * 输入参数名归一化：去空、去重、截断到 64 个。
+ *
+ * 去重是必须的——参数名在这个面板里就是标识，留两个同名的芯片会让「删掉哪个」
+ * 变成一次赌博。非数组（比如误传字符串）返回 `undefined`，由调用方当作「没提这件事」，
+ * 而不是当成「清空」。
+ */
+function pickInputParams(list) {
+  if (!Array.isArray(list)) return undefined
+  const seen = new Set()
+  const out = []
+  for (const raw of list) {
+    const name = text(raw, 80)
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+    if (out.length >= 64) break
+  }
+  return out
+}
+
 /** 端口：只认 n/e/s/w，其余归 null = 自动吸附 */
 const pickPort = (value) => (ARROW_PORTS.includes(value) ? value : null)
 
@@ -353,6 +374,8 @@ graphRouter.post('/nodes', (req, res, next) => {
         tagDetails: pickTagDetails(body.tagDetails, tags),
         refs: pickRefs(body.refs),
         topics: pickTopics(body.topics),
+        // 没给就不写这个键：schema 里它是 optional，凭空写个 [] 只会让每条记录都多一行
+        inputParams: pickInputParams(body.inputParams),
         parent: pickParent(body.parent, graph.nodes, ''),
         conditional: Boolean(body.conditional),
         position: pickPosition(body.position),
@@ -388,6 +411,17 @@ graphRouter.patch('/nodes/:id', (req, res, next) => {
       }
       if (body.refs !== undefined) node.refs = pickRefs(body.refs)
       if (body.topics !== undefined) node.topics = pickTopics(body.topics)
+      if (body.inputParams !== undefined) {
+        const params = pickInputParams(body.inputParams)
+        if (params === undefined) {
+          // 不是数组：当「没提这件事」，既不写也不清——把误传当成删除是最坏的一种手滑
+        } else if (params.length) {
+          node.inputParams = params
+        } else {
+          // 空数组等于「这个节点没有登记参数」，把键删掉，别在文件里留一条空壳
+          delete node.inputParams
+        }
+      }
       if (body.parent !== undefined) node.parent = pickParent(body.parent, graph.nodes, node.id)
       if (body.conditional !== undefined) node.conditional = Boolean(body.conditional)
       if (body.position !== undefined) node.position = pickPosition(body.position)
@@ -590,12 +624,16 @@ graphRouter.get('/versions', (_req, res, next) => {
 /** GET /api/graph/versions/:id —— 单个快照详情（含节点/关系数量与预览标签） */
 graphRouter.get('/versions/:id', (req, res, next) => {
   readSnapshot(req.params.id)
-    .then(({ meta, graph }) =>
+    .then(({ meta, graph, edits }) => {
+      if (edits) {
+        res.json({ version: meta, edits })
+        return
+      }
       res.json({
         version: meta,
         graph: { ...graph, nodes: graph.nodes.slice(0, 12).map((node) => ({ id: node.id, label: node.label })) },
-      }),
-    )
+      })
+    })
     .catch(next)
 })
 
@@ -620,7 +658,7 @@ graphRouter.delete('/versions/:id', (req, res, next) => {
 /** POST /api/graph/versions/:id/rollback —— 回滚到指定快照（回滚前会再存一份当前状态） */
 graphRouter.post('/versions/:id/rollback', (req, res, next) => {
   rollbackToSnapshot(req.params.id)
-    .then((saved) => res.json({ graph: saved, rolledBackTo: req.params.id }))
+    .then((result) => res.json(result))
     .catch(next)
 })
 

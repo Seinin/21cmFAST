@@ -2,6 +2,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DATA_DIR, GRAPH_FILE, HISTORY_DIR, SNAPSHOT_LIMIT } from './paths.mjs'
+import { restoreChainSnapshot } from './chainEdits.mjs'
 import { emptyGraph, parseGraph, tryParseGraph } from './schema.mjs'
 
 /** 串行写队列：单进程内保证不会出现并发写导致的数据错乱 */
@@ -173,39 +174,67 @@ export async function writeGraph(nextGraph, reason = 'update') {
 /** 快照列表（新到旧），只返回元信息，不带图谱正文 */
 export async function listSnapshots() {
   await ensureDirs()
-  const names = (await listSnapshotNames()).reverse()
-  return Promise.all(
+  /*
+   * 历史里现在有两种快照：
+   *   · `graph-*.json` —— 工程视角那张整图（`data/graph.json` 每次写盘前留一份）；
+   *   · `chain-*.json` —— 物理链的手动补丁（`data/chain-edits.json` 每次写盘前留一份）。
+   * 分开列、分开回滚：两边的数据形状不同，混成一份会让人分不清在恢复哪张图。
+   */
+  const names = (await fs.readdir(HISTORY_DIR).catch(() => [])).filter((name) => name.endsWith('.json'))
+  const versions = await Promise.all(
     names.map(async (name) => {
       const full = path.join(HISTORY_DIR, name)
       const stat = await fs.stat(full).catch(() => null)
       const raw = await readJson(full).catch(() => null)
+      const chain = name.startsWith('chain-')
       return {
         id: name,
+        kind: chain ? 'chain' : 'graph',
         reason: raw?.reason || 'unknown',
         savedAt: raw?.savedAt || '',
         size: stat?.size || 0,
-        nodes: raw?.graph?.nodes?.length ?? 0,
-        edges: raw?.graph?.edges?.length ?? 0,
+        // 链补丁没有"整图的节点数"：报它加了多少模块 / 多少箭头，口径写在面板上
+        nodes: chain ? (raw?.edits?.addedNodes?.length ?? 0) : (raw?.graph?.nodes?.length ?? 0),
+        edges: chain ? (raw?.edits?.addedEdges?.length ?? 0) : (raw?.graph?.edges?.length ?? 0),
         /** 保留副本（手动另存）：不参与轮转，可单独删除 */
         pinned: Boolean(raw?.pinned) || isKeepName(name),
       }
     }),
   )
+  /*
+   * **按时间排**，不按文件名：`graph-*` 与 `chain-*` 首字母不同，按名字倒序会把
+   * 刚保存的链快照排到最后一页去——面板首条于是就永远停在那张旧工程图上。
+   */
+  return versions.sort((a, b) => String(b.savedAt).localeCompare(String(a.savedAt)))
 }
 
-/** 读取单个快照的图谱正文 */
+/** 读取单个快照：工程图给 `graph`，链补丁给 `edits` */
 export async function readSnapshot(id) {
   const safe = path.basename(String(id))
   const full = path.join(HISTORY_DIR, safe)
   const raw = await readJson(full)
+  if (safe.startsWith('chain-')) {
+    if (!raw?.edits) throw new Error('快照内容缺失')
+    return { meta: raw, edits: raw.edits }
+  }
   if (!raw?.graph) throw new Error('快照内容缺失')
   return { meta: raw, graph: parseGraphSafe(raw.graph) }
 }
 
-/** 回滚到指定快照：当前图谱会先被快照保存，因此回滚本身也可再撤销 */
+/**
+ * 回滚到指定快照。两种快照各回各的地方：
+ *   · 工程图 → 走 `writeGraph`（写之前也会再快照一次，因此回滚可再撤销）；
+ *   · 链补丁 → `restoreChainSnapshot`（同样先快照当前补丁）。
+ */
 export async function rollbackToSnapshot(id) {
-  const { graph } = await readSnapshot(id)
-  return writeGraph(graph, `rollback:${path.basename(String(id))}`)
+  const safe = path.basename(String(id))
+  if (safe.startsWith('chain-')) {
+    const edits = await restoreChainSnapshot(path.join(HISTORY_DIR, safe))
+    return { edits, rolledBackTo: safe }
+  }
+  const { graph } = await readSnapshot(safe)
+  const saved = await writeGraph(graph, `rollback:${safe}`)
+  return { graph: saved, rolledBackTo: safe }
 }
 
 /**

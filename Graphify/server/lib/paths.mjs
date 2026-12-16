@@ -33,14 +33,39 @@ export const GRAPH_FILE = path.join(DATA_DIR, 'graph.json')
  */
 export const CHAIN_LAYOUT_FILE = path.join(DATA_DIR, 'chain-layout.json')
 
+/**
+ * 物理链页的**手动修改层**（`data/chain-edits.json`）。
+ *
+ * 与 `chain-layout.json` 同级的另一份覆盖层：那一份只记坐标，这一份记内容
+ * （改名、改摘要、加参数、加/删模块与箭头）。生成物 `src/generated/physics-chain.json`
+ * 与真源 `docs/notes/physics-chain/chain.json` 都不动——要还原，删掉这个文件即可。
+ */
+export const CHAIN_EDITS_FILE = path.join(DATA_DIR, 'chain-edits.json')
+
 /** 自动快照目录 */
 export const HISTORY_DIR = path.join(DATA_DIR, 'history')
+
+/**
+ * **首次启动的种子**（`seed/chain-edits.json` + `seed/chain-layout.json`）。
+ *
+ * 云上的持久盘第一次挂上来是空的；仓库里的 `data/` 又被 .gitignore 挡在版本库外，
+ * 所以图必须另带一份种子：盘空 → 拷种子；盘里有东西 → 一个字节都不动。
+ * 这样"仓库里有什么"决定全新环境的起点，"盘里有什么"决定重启后的现状。
+ */
+export const SEED_DIR = process.env.GRAPHIFY_SEED_DIR
+  ? path.resolve(process.env.GRAPHIFY_SEED_DIR)
+  : path.join(ROOT_DIR, 'seed')
 
 /** 前端构建产物目录 */
 export const DIST_DIR = path.join(ROOT_DIR, 'dist')
 
 /** 快照保留上限（超出后从最旧开始滚动清理） */
-export const SNAPSHOT_LIMIT = Number(process.env.GRAPHIFY_SNAPSHOT_LIMIT || 50)
+export const SNAPSHOT_LIMIT = Number(process.env.GRAPHIFY_SNAPSHOT_LIMIT || 10)
+/**
+ * **物理链补丁的历史份数**。与工程图分开算：补丁一次只有几 KB，
+ * 但改得勤（拖一个开关就是一次写盘），留太多会变成一堆没人看的碎片。
+ */
+export const CHAIN_SNAPSHOT_LIMIT = Number(process.env.GRAPHIFY_CHAIN_SNAPSHOT_LIMIT || 10)
 
 /**
  * 单次 JSON 请求体上限。默认 8mb；节点数放开后若「一次导入」的体积仍不够，调大它

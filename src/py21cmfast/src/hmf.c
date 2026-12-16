@@ -1551,18 +1551,18 @@ double minimum_source_mass(double redshift, bool xray) {
         min_factor = 50.;  // small lower bound to cover far below the turnover
     else
         min_factor = 1.;  // sharp cutoff
-
+    //质量依赖且不使用MCG就要砍下限50倍
     if (astro_options_global->USE_MCGS) {
         Mmin = M_MIN_INTEGRAL;  // overrides the rest of the options
     } else if (astro_options_global->M_MIN_in_Mass) {
         // NOTE: previously this divided Mturn by 50 in spin temperature, but not in the ionised box
         //      which I think is a bug with M_MIN_in_Mass, since there is a sharp cutoff
-        Mmin = astro_params_global->M_TURN_STELLAR_FEEDBACK;
+        Mmin = astro_params_global->M_TURN_STELLAR_FEEDBACK; //自定义
     } else {
         // if the virial temp minimum is set below ionisation we need to set mu accordingly
         t_vir_min = xray ? astro_params_global->X_RAY_Tvir_MIN : astro_params_global->ION_Tvir_MIN;
         mu_factor = t_vir_min < 9.99999e3 ? 1.22 : 0.6;
-        Mmin = TtoM(redshift, t_vir_min, mu_factor);
+        Mmin = TtoM(redshift, t_vir_min, mu_factor);//用温度来定
     }
 
     // Unused WDM model
@@ -1570,6 +1570,15 @@ double minimum_source_mass(double redshift, bool xray) {
     //      Mmin = fmax(Mmin,M_J_WDM());
     //  }
 
+    // ---- selection rule for the returned mass bound ----
+    // Base value (first match wins):
+    //   USE_MCGS      -> M_MIN_INTEGRAL            (fixed 1e5 Msun, overrides everything)
+    //   M_MIN_in_Mass -> M_TURN_STELLAR_FEEDBACK   (mass supplied directly)
+    //   else          -> TtoM(z, Tvir_MIN, mu),    Tvir_MIN = X_RAY_Tvir_MIN (xray) | ION_Tvir_MIN,
+    //                                              mu = 1.22 (T<1e4K, neutral) | 0.6 (T>=1e4K, ionised)
+    // Then scaled by min_factor:
+    //   /50 : mass-dependent model (exponential turnover) -> integrate 50x below the turnover
+    //   /1  : sharp cutoff -> the base value IS the minimum source mass
     Mmin /= min_factor;
 
     return Mmin;

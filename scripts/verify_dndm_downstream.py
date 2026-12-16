@@ -20,7 +20,7 @@ verify_dndm_downstream.py - FDM 下游积分验证（change: verify-dndm-downstr
 
 口径：
 * Nion/SFRD 的 `log10mturns` = log10(周转质量/M_sun)，取 CDM 冷却阈值
-  `mcrit_cdm(z) = 3.314e7*(1+z)^-1.5`，ACG 与 MCG 共用同一张表（与 docs/ACG_MCG_manual.md 一致）。
+  `mcrit_cdm(z) = 3.314e7*(1+z)^-1.5`，ACG 与 MCG 共用同一张表（与 docs/ACG_MCG.md 一致）。
 * LF 的 `mturnovers`/`mturnovers_mini` 为**线性**质量（C 侧期望线性值）。
 * `Muv = 51.63 - 2.5*log10(SFR*Luv_over_SFR)`，`Luv_over_SFR = 1/1.15e-28`。
 

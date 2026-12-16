@@ -11,7 +11,7 @@
 - [x] 2.2 `upstream-wiki-report.md`（改名后）：同口径改写
 - [x] 2.3 `atlas/README.md` 表头「你的目的」→「目标」
 - [x] 2.4 `FDM.md`：「你复现论文上游图时」「本次不修复任何偏离」
-- [x] 2.5 `ACG_MCG_dataflow.md`「先给你一张全景」、`INITIAL_CONDITIONS.md`「若你以为…」、`FDM_mcrit_report.md`「要求你**自己算**」、`FDM_baryon_density_review.md`「张力与未决」→「张力与开放问题」
+- [x] 2.5 `ACG_MCG.md`「先给你一张全景」、`INITIAL_CONDITIONS.md`「若你以为…」、`FDM_mcrit_report.md`「要求你**自己算**」、`FDM_baryon_density_review.md`「张力与未决」→「张力与开放问题」
 - [x] 2.6 `physics-chain/README.md`：「本轮不管（用户 2026-09-29 定）」「待补名单为空」
 - [x] 2.7 `graphify/G0–G4`：G4 开篇「口径转换的补记」「旧口径」「（2026-09-30 起，用户口径：…）」、G4 §七「先记账，不自作主张」、G0 同类、G1/G3「（本轮只列不改）」
 - [x] 2.8 12 份 `physics-chain/modules/*.md` 第 3 行「变更 `graphify-chain-leaf-refs` 只交付框架」→ 中性表述（自检的骨架形状断言只看标题层级，安全）

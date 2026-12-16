@@ -115,7 +115,7 @@ export const tagDefinitionSchema = z.object({
    */
   group: looseString(40),
   /**
-   * 标签对应的 notes 文档（相对 `docs/notes` 的路径，如 `XRAY_physics_manual.md`）。
+   * 标签对应的 notes 文档（相对 `docs/notes` 的路径，如 `XRAY.md`）。
    *
    * **每个标签都必须有文档**：没有就建一篇（空的也算），不允许出现「有标签、没处可查」。
    * 由 superRefine 强制校验；UI 上点标签直接打开这篇文档。
@@ -191,6 +191,13 @@ export const nodeSchema = z.object({
   refs: z.array(refSchema).max(48).default([]),
   /** 所属话题 id 列表；空数组表示不参与话题过滤。id 必须存在于 meta.topics（见 graphSchema 的交叉校验） */
   topics: z.array(z.string().trim().min(1).max(40)).max(MAX_TOPICS).default([]),
+  /**
+   * 手工登记的输入参数名（画布页在属性面板里增删）。
+   *
+   * **不给默认值**：物理链页的参数是生成物烘好的，画布页绝大多数节点也没有参数，
+   * 若写成 `.default([])`，每次读盘都会给整张图补上空数组、再写回时凭空多出几百个字段。
+   */
+  inputParams: z.array(z.string().trim().min(1).max(80)).max(64).optional(),
   /** 父节点 id：用于画布 compound 分组与折叠；null 表示顶层 */
   parent: z.string().trim().max(80).nullable().default(null),
   /** 条件/可选节点：画布上用虚线框表达（见 types.ts 与 styles.ts） */
@@ -311,6 +318,8 @@ export const draftNodeSchema = z.object({
   refs: z.array(refSchema).max(48).default([]),
   /** 所属话题 id 列表；合并进图谱时由 graphSchema 统一校验是否已注册 */
   topics: z.array(z.string().trim().min(1).max(40)).max(MAX_TOPICS).optional(),
+  /** 手工登记的输入参数名；随草案一起导入，合并已有节点时不覆盖其现有参数 */
+  inputParams: z.array(z.string().trim().min(1).max(80)).max(64).optional(),
   /** 父节点 id 或名称；null/空串表示显式声明为顶层，未命中则降级为顶层并记一条警告 */
   parent: z.string().trim().max(140).nullable().optional(),
   /** 条件/可选节点（画布虚线框） */

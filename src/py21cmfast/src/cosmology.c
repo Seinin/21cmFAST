@@ -229,7 +229,7 @@ double transfer_function(double k) {
         case 4:
             return transfer_function_White(k);
         case 5:
-            return transfer_function_CLASS(k, 1, 0);
+            return transfer_function_CLASS(k, 1, 0);//这一种需要吸收k2
         default:
             LOG_ERROR("No such power spectrum defined: %i", matter_options_global->POWER_SPECTRUM);
             Throw(ValueError);
@@ -283,7 +283,10 @@ double power_in_k(double k) {
         return 0.;
     } else {
         T = transfer_function(k);
-        if (matter_options_global->POWER_SPECTRUM < POWER_SPECTRUM_CLASS) {
+        if (matter_options_global->FDM) {
+            T *= T_F(k);
+        }
+        if (matter_options_global->POWER_SPECTRUM < POWER_SPECTRUM_CLASS) {//是否要把δm的k2吸收进去
             // In non-CLASS transfer functions (EH, BBKS, etc), the convention is that the transfer
             // function approches unity as k->0. We therefore have to multiply by k^2 in order to
             // match with the CLASS notation that is used below.
@@ -300,9 +303,6 @@ double power_in_k(double k) {
                                       (2.0 * SIGMAK_VCB_PM * SIGMAK_VCB_PM));
         }
         // FDM: multiply by T_F(k)^2 transfer function cutoff
-        if (matter_options_global->FDM) {
-            p *= T_F(k) * T_F(k);
-        }
         return p;
     }
 }
@@ -753,7 +753,7 @@ double dtdz(float z) {
     numer = dxdz * (1 + x * pow(pow(x, 2) + 1, -0.5));
     denom = x + sqrt(pow(x, 2) + 1);
     return (const1 * numer / denom);
-}
+} 
 
 /* Time derivative of the growth function at z */
 double ddickedt(double z) {

@@ -52,7 +52,7 @@ void make_density_grid(float redshift, fftwf_complex *fft_density_grid, InitialC
         vel_pointers_2LPT[2] = boxes->lowres_vz_2LPT;
         dens_pointer = boxes->lowres_density;
     }
-
+    //以上仅仅是依据PERTURBONHIGHRES把数据拿出来
     // ***************   BEGIN INITIALIZATION   ************************** //
 
     LOG_DEBUG("Computing Perturbed Field at z=%.3f", redshift);
@@ -72,8 +72,8 @@ void make_density_grid(float redshift, fftwf_complex *fft_density_grid, InitialC
                     for (k = 0; k < box_dim[2]; k++) {
                         grid_index = grid_index_general(i, j, k, box_dim);
                         fft_index = grid_index_fftw_r(i, j, k, box_dim);
-                        *((float *)fft_density_grid + fft_index) =
-                            growth_factor * dens_pointer[grid_index];
+                        *((float *)fft_density_grid + fft_index) =//用的是fft复场的内存结构，可知接下来要做傅里叶变换
+                            growth_factor * dens_pointer[grid_index];//线性情况，直接乘以一个Dz
                     }
                 }
             }
@@ -88,7 +88,7 @@ void make_density_grid(float redshift, fftwf_complex *fft_density_grid, InitialC
                 for (j = 0; j < box_dim[1]; j++) {
                     for (k = 0; k < box_dim[2]; k++) {
                         fft_index = grid_index_fftw_r(i, j, k, box_dim);
-                        *((float *)fft_density_grid + fft_index) = 0.;
+                        *((float *)fft_density_grid + fft_index) = 0.;//防御性写法
                     }
                 }
             }
@@ -105,7 +105,7 @@ void make_density_grid(float redshift, fftwf_complex *fft_density_grid, InitialC
         }
         int hi_dim[3] = {simulation_options_global->DIM, simulation_options_global->DIM, D_PARA};
         move_grid_masses(redshift, boxes->hires_density, hi_dim, vel_pointers, vel_pointers_2LPT,
-                         box_dim, resampled_box, box_dim);
+                         box_dim, resampled_box, box_dim);//核心算法入口，红移，高/低速度场
 
         LOG_SUPER_DEBUG("resampled_box: ");
         debugSummarizeBoxDouble(resampled_box, box_dim[0], box_dim[1], box_dim[2], STANDARD_LAYOUT,
@@ -121,7 +121,7 @@ void make_density_grid(float redshift, fftwf_complex *fft_density_grid, InitialC
                     for (k = 0; k < box_dim[2]; k++) {
                         grid_index = grid_index_general(i, j, k, box_dim);
                         fft_index = grid_index_fftw_r(i, j, k, box_dim);
-                        *((float *)fft_density_grid + fft_index) = resampled_box[grid_index];
+                        *((float *)fft_density_grid + fft_index) = resampled_box[grid_index];//fftdensityfield出去的时候是fft内存结构
                     }
                 }
             }
@@ -143,21 +143,21 @@ void assign_to_lowres_grid(fftwf_complex *hires_grid, fftwf_complex *lowres_grid
     double dim_ratio = hi_dim[0] / (double)lo_dim[0];
     // We need to downsample the high-res grid to the low-res grid
     dft_r2c_cube(matter_options_global->USE_FFTW_WISDOM, hi_dim[0], hi_dim[2],
-                 simulation_options_global->N_THREADS, hires_grid);
+                 simulation_options_global->N_THREADS, hires_grid);//在makedentisyfield的末尾已经变成了fft内存结构，这里可以直接r2c
 
     // Need to save a copy of the unfiltered density field for the velocities
 
     // TODO: The grid saving is awkward, it happens in different functions depending on the
     //  resolution, and the low-res grid is saved *after* the smoothing
-    memcpy(saved_grid, hires_grid, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);
+    memcpy(saved_grid, hires_grid, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);//savedgrid是没有模糊的高分辨率密度场
 
     // Now filter the box
     filter_box(hires_grid, hi_dim, FILTER_TOPHAT,
-               physconst.l_factor * simulation_options_global->BOX_LEN / (lo_dim[0] + 0.0), 0., 0.);
+               physconst.l_factor * simulation_options_global->BOX_LEN / (lo_dim[0] + 0.0), 0., 0.);//tophat模糊
 
     // FFT back to real space
     dft_c2r_cube(matter_options_global->USE_FFTW_WISDOM, hi_dim[0], hi_dim[2],
-                 simulation_options_global->N_THREADS, hires_grid);
+                 simulation_options_global->N_THREADS, hires_grid);//K空间乘法
 
 #pragma omp parallel private(i, j, k) num_threads(simulation_options_global -> N_THREADS)
     {
@@ -414,7 +414,7 @@ int ComputePerturbedField(float redshift, InitialConditions *boxes,
 
         // allocate memory for the updated density, and initialize
         LOWRES_density_perturb =
-            (fftwf_complex *)fftwf_malloc(sizeof(fftwf_complex) * HII_KSPACE_NUM_PIXELS);
+            (fftwf_complex *)fftwf_malloc(sizeof(fftwf_complex) * HII_KSPACE_NUM_PIXELS);//low一定要有
 
         if (matter_options_global->PERTURB_ON_HIGH_RES) {
             HIRES_density_perturb =
@@ -428,13 +428,13 @@ int ComputePerturbedField(float redshift, InitialConditions *boxes,
 
         fftwf_complex *fft_density_grid = matter_options_global->PERTURB_ON_HIGH_RES
                                               ? HIRES_density_perturb
-                                              : LOWRES_density_perturb;
+                                              : LOWRES_density_perturb;//代词的观点看这一类指针
 
-        make_density_grid(redshift, fft_density_grid, boxes);
+        make_density_grid(redshift, fft_density_grid, boxes);//输入红移，高/低扰动场桌子，IC；这一步就完成了位移场，得到了红移z的密度场
 
         // Move data from high-res to low-res grid if needed, and convert to delta
         if (matter_options_global->PERTURB_ON_HIGH_RES) {
-            assign_to_lowres_grid(HIRES_density_perturb, LOWRES_density_perturb,
+            assign_to_lowres_grid(HIRES_density_perturb, LOWRES_density_perturb,//注意这块内存在makedensityfield中名字叫fftdensityfield
                                   density_perturb_saved);
         }
         if (matter_options_global->PERTURB_ALGORITHM > PERTURB_ALGORITHM_LINEAR) {

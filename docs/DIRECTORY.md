@@ -17,10 +17,8 @@ docs/
 │   ├── FDM_code_migration.md     ( 11 KB)  ★ CDM → FDM 代码迁移方案（P0–P5 + 验证）
 │   ├── FDM_nebrin_mcrit.md       ( 30 KB)  ★ B 路线（Nebrin+23）：一页结论 + 论文评价 + 改造方案（公式入附录 A–C）
 │   ├── FDM_criterion_lineage.md  ( 16 KB)  ★ 判据文献谱系：建模 / 判据类型 / 关系矩阵 / 口径冲突 / 该引谁
-│   ├── ACG_MCG_manual.md         ( 36 KB)  ACG/MCG 双通道模型手册
-│   ├── ACG_MCG_dataflow.md       ( 49 KB)  ACG/MCG 数据流与变量对照
-│   ├── XRAY_physics_manual.md    ( 57 KB)  X 射线通道：物理
-│   ├── XRAY_engineering_manual.md( 64 KB)  X 射线通道：工程实现
+│   ├── ACG_MCG.md                ( 85 KB, 1100 行)  ACG/MCG 双通道：第一编概念（模型、公式、阈值）+ 第二编调用（一次红移步的数据流）
+│   ├── XRAY.md                   (121 KB, 1370 行)  X 射线通道：第一编物理（P0–P5）+ 第二编工程（E0–E5 与参数表）
 │   ├── CODE_TOPOLOGY.md          ( 71 KB, 1025 行)  ★ 代码逻辑拓扑：C 端 31 个计算单元的自顶向下分层框架
 │   ├── INITIAL_CONDITIONS.md     ( 32 KB,  493 行)  ★ 专题：初始条件（自顶向下垂直切片：入口 → 算法流程 → 逐步代码解析 → 关键量）
 │   ├── upstream-wiki-report.md   ( 28 KB,  353 行)  DeepWiki 上游三主题转述与核验（**非权威**：AI 生成 + 关键点已回本仓核对；**自顶向下**写法）
@@ -56,8 +54,8 @@ docs/
 | 冷却通道的 CDM 拟合因子依赖审计（A–E 分类） | `FDM.md` 第二篇 | |
 | 一致性审计与冲突裁决、版本基线 | `FDM.md` 第四篇 | |
 | 未实施的备选方案（只改 $M_{\rm turn}$、Du+17 完整解） | `FDM.md` 第五篇 | 存档性质 |
-| ACG/MCG 通道 | `ACG_MCG_manual.md` + `ACG_MCG_dataflow.md` | |
-| X 射线通道 | `XRAY_physics_manual.md` + `XRAY_engineering_manual.md` | |
+| ACG/MCG 通道 | `ACG_MCG.md`（第一编概念 / 第二编调用） | 2026-10-31 由原 `ACG_MCG_manual.md` 与 `ACG_MCG_dataflow.md` 合并 |
+| X 射线通道 | `XRAY.md`（第一编物理 / 第二编工程） | 2026-10-31 由原 `XRAY_physics_manual.md` 与 `XRAY_engineering_manual.md` 合并 |
 | **代码逻辑拓扑**：C 端计算链的阶段划分、阶段内的子过程、每个子过程由哪个计算单元负责、复杂分支深处的关键过程与关键量 | **`CODE_TOPOLOGY.md`** | 2026-09-19 新增；对象是 `src/py21cmfast/src` 的 31 个 `.c`。**它是「代码怎么分层」的唯一权威**——其余文档讲物理与实现细节时不重复画这张图，只写「见 `CODE_TOPOLOGY.md` §…」。分层规则：每层只给该层最粗糙的骨架，函数名与参数只出现在分支末端 |
 | **全仓自上而下分层**：把 Python 与 C 串成**同一条流水线**的「入口与产物 → 阶段 → 子过程 → 计算单元 → 关键过程与关键量」 | **`atlas/`** | 2026-09-20 新增；对象是 `src/py21cmfast`（Python 侧 + C 侧，不含测试/工具/离线脚本）。**读它从 `atlas/README.md` 进**——那是压成一页的导览（一张流水线总图 + 九步走一遍 + 常见问题直跳）；**按问题查用 `atlas/INDEX.md`**（71 个子过程按"我想知道什么"分组、入口产物速查、"想改什么就去哪"倒排表）；维护契约与锚点注册表在 `atlas/CONVENTIONS.md`（读者不必看）。C 端细节仍以 `CODE_TOPOLOGY.md` 为准，atlas 的后端两层只给骨架 + 指针，不复制其正文。分层规则：一层一个文件，每层只写本层概念，跨层一律用链接跳转。**唯一例外**：`atlas/L0-pipeline.md` §1.3 用**伪代码对照**讲清三条时间流水线（E1/E2/E3）的差别，其中允许出现编排层符号名——豁免名单在 `atlas/CONVENTIONS.md` §3.3 显式枚举 |
 | **某一条链的算法与代码解析**（垂直切片：对外入口 → 算法总流程 → 逐步代码解析 → 关键量与参数 → 边界与坑） | **`INITIAL_CONDITIONS.md`**（`docs/notes/`，首份专题） | 2026-09-21 新增。**它跨层**，所以不属于 `atlas/` 的 L0–L4——atlas 按"层"横切，本类文档按"主题"竖切；也**不复制** `CODE_TOPOLOGY.md` 的分层结论，只在末尾用追溯表把每一节映射回 atlas 编号。读它从 [atlas 导览](notes/atlas/README.md) 或 [主题索引](notes/atlas/INDEX.md) 进；后续同类专题沿用这个形态 |
@@ -221,7 +219,7 @@ docs/
 | 重建命令 | `cd Graphify && node scripts/export-code-outline.mjs && node scripts/build-code-graph.mjs && node scripts/import-graph.mjs data/code-draft.json --replace`；三条命令依次是「框架文档 → 大纲」「大纲 → 草案（校验 + 锚点回填）」「草案 → 主图（导入默认附带写后回读校验）」。前两条都支持 `--stdout` 做零落盘预览，导入器支持 `--dry-run` 预览差异 |
 | 内容来源 | 单一人工来源是 `docs/notes/CODE_TOPOLOGY.md`（改内容只改它）；`data/code.outline.json` 由 `export-code-outline.mjs` 机械导出（`##` 阶段 → 话题、标题层级 → `parent`、每节首段 → 摘要、标题本身 → 引用），`data/code-draft.json` 由生成器产出——两者都是派生物，不手工编辑 |
 | 改标题的代价 | 节点标题即锚点。改了文档标题后**必须重跑 `export-code-outline.mjs`**，否则 `build-code-graph.mjs` 会以「锚点解析失败」退出并指出是哪个节点，不产出草案（改动不会静默生效一半） |
-| 与权威文档的关系 | 这棵树只讲「代码怎么分层」，物理含义与实现细节仍以 §2 的权威文档为准（ACG/MCG 通道见 `ACG_MCG_manual.md`、X 射线见 `XRAY_engineering_manual.md`）；跨阶段耦合（源项横跨电离与热温度、电子分数回流、全局校准件等）集中写在该文档末尾的附录里 |
+| 与权威文档的关系 | 这棵树只讲「代码怎么分层」，物理含义与实现细节仍以 §2 的权威文档为准（ACG/MCG 通道见 `ACG_MCG.md`、X 射线见 `XRAY.md`）；跨阶段耦合（源项横跨电离与热温度、电子分数回流、全局校准件等）集中写在该文档末尾的附录里 |
 
 ### 8.2 备选主图：Nion 积分两乘子树
 
@@ -237,7 +235,7 @@ docs/
 | 默认展开与预算 | 打开时只显示顶层节点，再按「层浅 → 直系子多 → id 字典序」确定性展开到可见数 ≤ **25**（`MAX_VISIBLE_NODES`；当前主图「全部开启」视图恰好用满 25），同一组开关每次结果一致；任何会超限的展开都被拒绝且**不改动画布**，并提示「已到上限 25，请收起其他分支，或在话题面板里关掉一部分话题」；工具条「全部收起」只留顶层，「展开到上限」在预算内尽量展开、未展开完时说明原因 |
 | 互斥与兼容 | 无 `topics` 字段的旧图（骨架视图、历史快照）视为「不做话题过滤」，仍可正常打开；`cloneGraph()` 已深拷贝 `topics`/注册表，编辑副本不会带改原图 |
 | 话题数据的落盘与校验 | `meta.topics` 与 `node.topics` 必须完整落盘，否则顶栏话题选择器整块不渲染（`TopBar` 以注册表为空即隐藏）。**改动 `server/lib/schema.mjs` 等由服务端加载的模块后必须重启 dev 服务**：运行中的进程内存里是旧 schema，会按 zod 默认 strip 行为把新字段静默丢弃（曾因此在一次前端导入中丢掉全部话题数据，时间线：服务 10:26 启动 < schema 13:51 改动 < 写入 14:22）。`import-graph.mjs` 现已内置写后回读校验来兜住这种情况 |
-| 锚点 | 106 条 `refs` 全部由 `mdIndex.mjs` 的真实 `heading.slug` 回填（`ACG_MCG_manual.md` 61 / `ACG_MCG_dataflow.md` 32 / `FDM.md` 7 / `FDM_criterion_lineage.md` 3 / `FDM_nebrin_mcrit.md` 2 / `FDM_mcrit_report.md` 1），生成时零失配、零歧义。2026-09-19 复核：`FDM_nebrin_mcrit.md` 的两条锚点曾因该文档一行 `~~~~~~` 被误判为代码围栏而失效（该文档只剩前 4 个标题进索引），修掉那一行后恢复 106/106 命中 |
+| 锚点 | 106 条 `refs` 全部由 `mdIndex.mjs` 的真实 `heading.slug` 回填（`ACG_MCG.md` 93 = 原概念编 61 + 原调用编 32；`FDM.md` 7 / `FDM_criterion_lineage.md` 3 / `FDM_nebrin_mcrit.md` 2 / `FDM_mcrit_report.md` 1），生成时零失配、零歧义。2026-09-19 复核：`FDM_nebrin_mcrit.md` 的两条锚点曾因该文档一行 `~~~~~~` 被误判为代码围栏而失效（该文档只剩前 4 个标题进索引），修掉那一行后恢复 106/106 命中 |
 | 重建命令 | `cd Graphify && node scripts/build-nion-graph.mjs && node scripts/import-graph.mjs data/nion-draft.json --replace`；`--stdout` 只预览统计与逐条锚点解析，`--topics` 打印各话题的成员/顶层方块数（并标出其中由提升而来的数量），`--topics=nion` 详列单话题（含每个成员的提升后父级），`--outline=…` 换一份大纲做校验回归（不落盘、连写后校验一并跳过）；导入默认附带**写后回读校验**——先比对称谓级字段指纹（话题注册表 / 节点话题归属 / 节点 / 引用 / 关系）与落盘结果，再探测运行中 dev 服务的读接口，两侧不一致即打印差异并以非零码退出、提示重启服务；`--no-verify` 关闭校验，`--port=5178` 指定被探测端口 |
 | 内容来源 | `Graphify/data/nion.outline.json`（v2 格式：`topics` 注册表 + 扁平 `nodes`，每节点带 `parent`/`topics`；改节点只动这个文件，`refs` 只写标题文本或正则、**绝不手写 slug**；生成器会拒绝解析失败、锚点歧义、`parent` 悬空/成环、深度超限、类型非法、话题未注册与超长字段） |
 | 与权威文档的关系 | 「待确认」话题专门收纳"实现与文档对不上"的口径（FDM 侧条件 σ 表与 `dndm_FDM` 的两表口径、文档中的 `M_MIN_ATG` 在本仓库并不存在、Lagrangian 模式下条件积分是否仍生效、与 FDM 报告的口径交叉核对）；结论仍以 §2 的权威文档为准 |
@@ -261,7 +259,7 @@ docs/
 | :--- | :--- |
 | 定位 | 顶栏第二页「物理链」（`view = 'chain'`，提示语「物理视角：观测量往下追到参数」）。**它不是主图的另一份**：数据在 `Graphify/src/generated/physics-chain.json`，与画布页的 `data/graph.json` 互不相干，主图替换（§8.1–§8.3）不影响它 |
 | 一级 | **11 个块** = **10 个过程块**（`kind:"process"`，可进入）+ **1 个层**（`kind:"layer"`：常数与网格，不可进入）；成员 **41 个**物理量（不重不漏），**文件不挂成员**（`stats.fileMembers` 恒为 0——层的锚里那些文件名只在 `codeAnchor` 里出现；常数与网格层的成员 `tgamma` 是物理量，计入 41） |
-| 边 | 依赖边 **58 条**（块内 26 + 跨块 32）；跨块依赖按「块对」合并成 **21 条接口边**，另有 **2 条回流边**（`feedback:*`），**静息不画**、悬浮块时显现（指针离开隐去），标签写跨块流动的量 |
+| 边 | 依赖边 **60 条**（块内 26 + 跨块 34）；跨块依赖按「块对」合并成 **21 条接口边**，另有 **2 条回流边**（`feedback:*`），**静息不画**、悬浮块时显现（指针离开隐去），标签写跨块流动的量 |
 | 图例 | 画布左下角一枚「图例」按钮（默认收起，点开在它上方铺开）：**两段条目都按"此刻真画出来的"派生**——要素种类由渲染器按此刻**可见的节点**报出，线型按此刻**可见的边**报出。主序一档在本页写作「同一红移内的数据流」，与「跨红移回流」并排；跨红移反馈开关关掉时，回流那条**从图例里消失**。口径见 `docs/notes/graphify/G0-绘制规范.md` §五 |
 | 子图 | 进入某块可见：成员 + 块内边 + **灰显的对外输入**（只读上下文）；不派生父层关系；进入权由 `enterable` 决定，自检断言「`enterable` 与块内连通性一致」；「进入子图 ↗」的数字只数**这个对象自己的**子对象（块＝它自己的成员数、成员＝它自己的实现步骤数；层与没有步骤的量不给入口），数字与"能不能进"同一处判据，没有子图不开空标签页；**只有一步的量也不给入口**（进去只看到一个孤盒＝空入口，自检断言每条子图至少两个步骤）——那一步的函数与核心行写进模块文档的成员小节（`- 实现：`） |
 | 参数 | `params` 五组：`drivers` 8 / `astro` 29 / `cosmo` 12 / `numeric` 5 / `effects` 9 = **63**（组名由数据声明）；`paramMatrix` **62** 个参数有落点（61 个有 `nodes` 列表、1 个（`USE_UPPER_STELLAR_TURNOVER`）只门控边；余 1 个（`MAX_DVDR`）无落点，逐条见 `notes/graphify/G4-物理链.md` §五）；`effects` 组带 `gatesEdges`（它门控的边）+ `basis`（为什么挂这条边）；标签注册表 `graph.meta.tags` **62 条**（挂在 39 个节点上，由 `paramMatrix` 派生，`tagDetails` 写"这个标签在这个节点上怎么用"），每篇标签文档在 `docs/notes/tags/` |

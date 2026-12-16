@@ -9,7 +9,7 @@
 | 想知道 | 去哪 |
 | :--- | :--- |
 | 全貌（一张图 + 九步） | **§1**（自足） |
-| 某块在算什么、跟谁接 | **§2** → `graphify/G4-物理链.md` + `physics-chain/modules/<块>.md` |
+| 某块在算什么、跟谁接 | **§2** → `physics-chain/README.md` + `physics-chain/modules/<块>.md` |
 | 某个量/函数在哪个文件 | **§3.3 §3.4** → `atlas/L3-units.md`、`atlas/L0-pipeline.md#5` |
 | C 端逐行级分层 | **§3.3** → `CODE_TOPOLOGY.md`（C 端唯一权威） |
 | 三条流水线差别 | **§3.5** → `THREE_PIPELINES.md`、`atlas/L0-pipeline.md#13` |
@@ -42,82 +42,87 @@ P01 参数集 ─▶ P02 初始条件 ─┬─▶ P03 微扰场 ─────
 
 `P_21(k,z)`、`φ(M_1500,z)`、`τ_e`。它们不在任何块里，是链的出口——物理链就是**从观测往下追到参数**。
 
-### 2.2 十一个块（一级骨架）
+### 2.2 九个块（一级骨架）
 
-**划分依据 = 与代码同构**：一个块 = 一个 `.c` + 一个 `Compute*` + 一个输出盒子（层只声明文件）；成员取自该盒子的字段。
+**划分依据 = 物理量与场的依赖**：一个块 = 一组由「谁决定谁」串起来的物理量/场，**不是**一个代码模块——源场（`HaloBox.c:ComputeHaloBox`）与判据（`IonisationBox.c:ComputeIonizedBox`）是两个 `Compute*`，同属**电离场**一块。块的身份仍由真源逐块声明的 `codeAnchor` 钉住（跨两个 `Compute*` 的多带一份 `also`）。**没有层**：宇宙学常量只列清单、不建节点。
 
-| 位次 | 块（物理语言） | 真源 id | 性质 | 成员 | 代码锚 |
-| :-- | :--- | :--- | :--- | :-- | :--- |
-| 0 | 常数与网格 | `block:const` | **层** | 1 | `Constants.c` |
-| 1 | 宇宙学背景与物质功率谱 | `block:cosmo` | 过程 | 2 | `cosmology.c`·`init_ps` |
-| 2 | 初始条件 | `block:initial` | 过程 | 4 | `InitialConditions.c`·`ComputeInitialConditions` |
-| 3 | 引力扰动 | `block:grav` | 过程 | 2 | `PerturbedField.c`·`ComputePerturbedField` |
-| 4 | 晕目录与质量函数 | `block:halocat` | 过程 | 4 | `HaloCatalog.c`·`ComputeHaloCatalog` |
-| 5 | 晕到星系属性 | `block:galaxy` | 过程 | 5 | `PerturbedHaloCatalog.c`·`ComputePerturbedHaloCatalog` |
-| 6 | 网格化源项 | `block:halobox` | 过程 | 4 | `HaloBox.c`·`ComputeHaloBox` |
-| 7 | X 射线源的历史卷积 | `block:xray` | 过程 | 3 | `SpinTemperatureBox.c`·`UpdateXraySourceBox` |
-| 8 | 气体热与自旋温度 | `block:thermal` | 过程 | 7 | `SpinTemperatureBox.c`·`ComputeTsBox` |
-| 9 | 电离场 | `block:ionization` | 过程 | 6 | `IonisationBox.c`·`ComputeIonizedBox` |
+| 次序 | 块（物理语言） | 真源 id | 成员 | 代码锚 |
+| :-- | :--- | :--- | :-- | :--- |
+| 1 | 宇宙学背景与物质功率谱 | `block:cosmo` | 2 | `cosmology.c`·`init_ps` |
+| 2 | 初始条件 | `block:initial` | 4 | `InitialConditions.c`·`ComputeInitialConditions` |
+| 3 | 引力扰动 | `block:grav` | 2 | `PerturbedField.c`·`ComputePerturbedField` |
+| 4 | 晕目录与质量函数 | `block:halocat` | 3 | `HaloCatalog.c`·`ComputeHaloCatalog` |
+| 5 | 晕到星系属性 | `block:galaxy` | 5 | `PerturbedHaloCatalog.c`·`ComputePerturbedHaloCatalog` |
+| 7 | X 射线源的历史卷积 | `block:xray` | 3 | `SpinTemperatureBox.c`·`UpdateXraySourceBox` |
+| 8 | 气体热与自旋温度 | `block:thermal` | 7 | `SpinTemperatureBox.c`·`ComputeTsBox` |
+| 9 | 电离场（源场 + 判据） | `block:ionization` | 9 | `IonisationBox.c`·`ComputeIonizedBox` + `HaloBox.c`·`ComputeHaloBox` |
+| 10 | 亮温与观测 | `block:obs` | 3 | `BrightnessTemperatureBox.c`·`ComputeBrightnessTemp` |
 | 10 | 亮温与观测 | `block:obs` | 过程 | 3 | `BrightnessTemperatureBox.c`·`ComputeBrightnessTemp` |
 
 > 第 7、8 块**共用同一个 `.c`** 但函数与盒子不同，所以是两个块。
 > 输出盒子依次：`PhysicalConstants`/`CosmoTables`/`InitialConditions`/`PerturbedField`/`HaloCatalog`/`PerturbedHaloCatalog`/`HaloBox`/`XraySourceBox`/`TsBox`/`IonizedBox`/`BrightnessTemp`。
 
-**逐块成员（41 个，真源 `blocks.items[].members`）**
+**逐块成员（38 个 = 34 个量节点 + 4 个驱动量，真源 `blocks.items[].members`）**
 
 | 块 | 成员 |
 | :--- | :--- |
-| 常数与网格 | `tgamma` |
-| 宇宙学 | `transfer_fn` → `matter_power` |
+| 宇宙学背景与物质功率谱 | `transfer_fn` → `matter_power` |
 | 初始条件 | `initial_density`、`zeldovich_velocity`、`second_order_velocity`、`vcb` |
 | 引力扰动 | `perturb_field`、`perturb_velocity` |
-| 晕目录 | `tvir_min` → `mmin`、`hmf_impl` → `dn_dm` |
-| 晕到星系 | `scaling_relations`、`rho_star`、`phi_uv`、`fstar`、`lx` |
-| 网格化源项 | `source_grid`、`nion`、`nion_grid`、`zeta` |
-| X 射线 | `filtered_xray`、`filtered_sfr`、`mean_sfr` |
-| 热与自旋温度 | `eps_heat`、`tk`、`jalpha`、`xalpha`、`j21_lw`、`xc`、`ts` |
-| 电离场 | `q_hii`、`neutral_fraction`、`gamma_12`、`recomb`、`mfp`、`z_reion` |
+| 晕目录与质量函数 | `tvir_min` → `mmin`、`dn_dm` |
+| 晕到星系属性 | `scaling_relations`、`rho_star`、`phi_uv`、`fstar`、`lx` |
+| X 射线源的历史卷积 | `filtered_xray`、`filtered_sfr`、`mean_sfr` |
+| 气体热与自旋温度 | `eps_heat`、`tk`、`jalpha`、`xalpha`、`j21_lw`、`xc`、`ts` |
+| 电离场（源场 + 判据） | `zeta` → `nion_grid` / `nion`；`gamma_12`、`recomb` → `neutral_fraction` → `q_hii`；`mfp`、`z_reion` |
 | 亮温与观测 | `dtb`、`p21`、`tau_e` |
 
-**块内边 26 条**（每个可进入的块至少 1 条）；例：`transfer_fn → matter_power`（`cosmology.c:398` / `:450`）。出处：`chain.json`、`G4-物理链.md` §2.1、`physics-chain/modules/<块>.md`（11 篇手写，一模块一篇）。
+**块内边 26 条**（每个可进入的块至少 1 条）；例：`transfer_fn → matter_power`（`cosmology.c:398` / `:450`）。出处：`chain.json`、`physics-chain/README.md` §2.1、`physics-chain/modules/<块>.md`（**9 篇**手写，一模块一篇）。**算法不上图**：寻晕、质量函数拟合、离散晕累加、条件积分只写在模块文档的步骤小节里，不占成员、不占节点。
 
 ### 2.3 块间接口与回流
 
-58 条依赖边 = **块内 26** + **跨块 32**；跨块按"块对"合并为 **21 条接口边**，另有 **2 条跨红移回流边**（边条目合计 81 = 58+21+2）。**接口边静息不画**，悬浮块时显现，箭头文字只写跨块交付的量名。
+53 条依赖边 = **块内 26** + **跨块 27**；跨块按"块对"合并为 **15 条接口边**，另有 **2 条跨红移回流边**（边条目合计 70 = 53+15+2）。**接口边静息不画**，悬浮块时显现，箭头文字只写跨块交付的量名。
 
 接口边（上游 → 下游，括号内为交付量）：
 
-- 常数与网格 → 热与自旋温度（`T_γ`×3）、→ 亮温（`T_γ`）
-- 宇宙学 → 初始条件（`matter_power`）、→ 晕目录（`matter_power`）
-- 初始条件 → 引力扰动（`vcb`）、→ 晕目录（`initial_density`，**给晕查找器的是线性初始密度场**）、→ 热与自旋温度（`vcb`）、→ 电离场（`vcb`）、→ 网格化源项（`vcb`）
-- 引力扰动 → 热与自旋温度（`perturb_field`）、→ 电离场、→ 亮温
-- 晕目录 → 晕到星系（`dn_dm`/`mmin`×3）、→ 网格化源项（`dn_dm`）
-- 晕到星系 → 网格化源项（`scaling_relations`/`fstar`/`rho_star`）、→ 热与自旋温度（`lx`/`rho_star`）
-- 网格化源项 → 电离场（`nion`/`nion_grid`）、→ X 射线（`source_grid`）
-- X 射线 → 热与自旋温度（`filtered_xray`/`filtered_sfr`）
-- 热与自旋温度 → 亮温（`ts`）；电离场 → 亮温（`q_hii`×3）
+- X 射线源的历史卷积 → 气体热与自旋温度（`过滤后的 X 射线源、ρ̇*_R(x)`）
+- 初始条件 → 引力扰动（`δ_i(x)、v_1LPT(x)、v_2LPT(x)`）
+- 初始条件 → 气体热与自旋温度（`v_cb`）
+- 初始条件 → 电离场（`v_cb`）
+- 宇宙学背景与物质功率谱 → 初始条件（`σ(R) / Δ²(k)`）
+- 宇宙学背景与物质功率谱 → 晕目录与质量函数（`σ(R) / Δ²(k)`）
+- 引力扰动 → 亮温与观测（`δ(x)`）
+- 引力扰动 → 气体热与自旋温度（`δ(x)`）
+- 引力扰动 → 电离场（`δ(x)`）
+- 晕到星系属性 → X 射线源的历史卷积（`ρ̇*(z)`）
+- 晕到星系属性 → 气体热与自旋温度（`L_X、ρ̇*(z)`）
+- 晕到星系属性 → 电离场（`f*、ρ̇*(z)`）
+- 晕目录与质量函数 → 晕到星系属性（`dn/dM(M,z)、M_min(z)`）
+- 气体热与自旋温度 → 亮温与观测（`T_S(z)`）
+- 电离场 → 亮温与观测（`Q_HII(z) = 1 − x_HI(z)`）
+
+（上面 15 条按「块对」合并；`晕目录 → 电离场` 没有接口边——`M_turn` 是随源场一起并进电离场的块内量。）
 
 **两条回流边**（下游回喂上游，取自**上一个红移**的快照）：
 
 | 回流 | 载体 | 代码落点 |
 | :--- | :--- | :--- |
-| 热与自旋温度 → 网格化源项 | `ts` → `nion`：`J21_val = previous_spin_temp->J_21_LW[i]` 经 `lyman_werner_threshold(z, J21_val, curr_vcb)` 改写 `M_turn_m` | `HaloBox.c:495` · `get_log10_turnovers` |
-| 电离场 → 网格化源项 | `q_hii` → `nion`：`Gamma12_val = previous_ionize_box->ionisation_rate_G12[i]`、`zre_val = previous_ionize_box->z_reion[i]` 经 `reionization_feedback(z, Gamma12_val, zre_val)` 改写 `M_turn_r` | `HaloBox.c:496` · 同一个 `get_log10_turnovers` |
+| 气体热与自旋温度 → 电离场 | `ts` → `nion`：`J21_val = previous_spin_temp->J_21_LW[i]` 经 `lyman_werner_threshold(z, J21_val, curr_vcb)` 改写 `M_turn_m` | `HaloBox.c:495` · `get_log10_turnovers` |
+| 电离场 → 电离场（**块内回流**） | `q_hii` → `nion`：`Gamma12_val = previous_ionize_box->ionisation_rate_G12[i]`、`zre_val = previous_ionize_box->z_reion[i]` 经 `reionization_feedback(z, Gamma12_val, zre_val)` 改写 `M_turn_r` | `HaloBox.c:496` · 同一个 `get_log10_turnovers` |
 
-> **两条回流都落在同一个辅助函数** `get_log10_turnovers` 里（`HaloBox.c`；由 `ComputeHaloBox` 调用，`previous_spin_temp` / `previous_ionize_box` 是后者的形参）——改这块要同时看两条路。
+> **两条回流都落在同一个辅助函数** `get_log10_turnovers` 里（`HaloBox.c`；由 `ComputeHaloBox` 调用，`previous_spin_temp` / `previous_ionize_box` 是后者的形参）——改这块要同时看两条路。源场并入电离场之后，`q_hii` 那条的两端都落在**电离场**里（块内回流），`ts` 那条仍是跨块（气体热 → 电离场）。
 
 ### 2.4 参数：两条通道
 
 - **顶层物理驱动量**（真源 `drivers`，4 个）：`f*`、`ζ`、`T_vir^min`、`L_X`，带取值范围。
-- **`params` 五组，共 63**：`drivers` 8 / `astro` 29 / `cosmo` 12 / `numeric` 5 / `effects` 9；按代码里的类名分则是 `AstroParams` 40 / `CosmoParams` 12 / `AstroOptions` 11。
-- **参数 × 节点矩阵 `paramMatrix` 62 条**；**标签注册表 62 条**（一个参数一个标签）挂在 **39 个节点**上——注册表硬编码在生成脚本 `Graphify/scripts/build-physics-chain.mjs`，随生成物发为 `graph.meta.tags`。
+- **`params` 五组，共 66**：`drivers` 8 / `astro` 29 / `cosmo` 13 / `numeric` 5 / `effects` 11；按代码里的类名分则是 `AstroParams` 40 / `CosmoParams` 12 / `AstroOptions` 11。
+- **参数 × 节点矩阵 `paramMatrix` 65 条**（64 条带 `nodes`、1 条只带 `edges`）；**标签注册表 65 条**（一个参数一个标签）挂在 **45 个节点**上——注册表硬编码在生成脚本 `Graphify/scripts/build-physics-chain.mjs`，随生成物发为 `graph.meta.tags`。
 - **宇宙学参数分两类**：控制性选项（`HMF`、`POWER_SPECTRUM`、`SOURCE_MODEL`、`FILTER`、`FDM`…）**挂标签**，在 `MatterOptions`（`wrapper/inputs.py:560`）而**不在** `CosmoParams`；硬编码常量（`Constants.c:25` 的 `T_cmb = 2.7255`）**只写文档、不上图**。
 - **天体物理参数**（`AstroParams` 那 40 个）单独一个「抽屉」：选中词条 → 高亮相关模块。
 - **效应开关**（`USE_*`、`INTEGRATION_METHOD_*`、`PHOTON_CONS_TYPE`）**画在它门控的那条边**上。
 
 出处：`physics-chain/README.md` §八、`chain.json`、生成物 `Graphify/src/generated/physics-chain.json` 的 `stats` 与 `graph.meta.tags`。
 
-### 2.5 为什么是 11 块（口径转换史，遇旧文档分歧按此裁决）
+### 2.5 为什么是 9 块（口径转换史，遇旧文档分歧按此裁决）
 
 | 次 | 时间 | 从 → 到 |
 | :-- | :--- | :--- |
@@ -125,10 +130,11 @@ P01 参数集 ─▶ P02 初始条件 ─┬─▶ P03 微扰场 ─────
 | 二 | 10-01 | 按过程打包 → **与代码同构**（`.c` + `Compute*` + 盒子）；成员 28 → **38** |
 | 三 | 10-04 | 两个横切层 → **一个层**；**公共头文件那一路退场**，块数 12 → **11** |
 | 四 | 10-04 | 一对象一篇（49 篇）→ **一模块一篇（11 篇）** |
+| 五 | 10-15 | 按**代码模块边界** → 按**物理量与场的依赖**；撤「常数与网格」层与「网格化源项」块，算法项全部降级为文档步骤，块数 11 → **9** |
 
-> 后果：`block:kernel` 与 `modules/kernel.md` 已在第三次转换中**有意删除**，旧部署副本里那份是残留。自检 179 → 268 → **267** 项。
+> 后果：`block:kernel` 与 `modules/kernel.md` 已在第三次转换中**有意删除**；第五次里 `block:const`、`block:halobox` 撤下，`modules/halobox.md` 的内容并入 `modules/ionization.md`。自检 179 → 268 → 267 → **303** 项。
 
-出处：`graphify/G4-物理链.md` §1.2。
+出处：`physics-chain/README.md` §1.2。
 
 ## 3 代码面
 
@@ -203,7 +209,7 @@ P01 参数集 ─▶ P02 初始条件 ─┬─▶ P03 微扰场 ─────
 
 ### 4.2 物理链图 `Graphify/src/generated/physics-chain.json`
 
-由真源 `docs/notes/physics-chain/chain.json` **机械生成**（`npm run build:chain`，自检 `npm run check:chain`，**267 项**）：11 块 + 41 成员 + 81 条边（58 依赖 + 21 接口 + 2 回流）+ 63 参数 + 62 条标签注册 + 55 处成员代码落点（去重后 `stats.codeSites`；真源核定 `codeSitesFromChain` 记 56 条）。
+由真源 `docs/notes/physics-chain/chain.json` **机械生成**（`npm run build:chain`，自检 `npm run check:chain`，**303 项**）：9 块 + 38 成员（34 个量节点 + 4 个驱动量）+ 70 条边（53 依赖 + 15 接口 + 2 回流）+ 66 参数 + 65 条标签注册 + 50 处成员代码落点（去重后 `stats.codeSites`；真源核定 `codeSitesFromChain` 记 51 条）。
 
 > **改图先改真源**：改 `chain.json`，再 `build:chain`；不要改生成物。
 
@@ -246,6 +252,6 @@ P01 参数集 ─▶ P02 初始条件 ─┬─▶ P03 微扰场 ─────
 **改任何东西前先读 `docs/DIRECTORY.md`**（那是对外声明"哪份文档对哪个主题权威"的唯一入口，含"禁止"条款）。要点：
 
 - **代码分层**：C 端 = `CODE_TOPOLOGY.md`；全仓自上而下 = `atlas/`（从 `atlas/README.md` 进，按问题查 `atlas/INDEX.md`）。
-- **物理链**：真源 = `physics-chain/chain.json`；口径账本 = `physics-chain/README.md`；画法规范 = `graphify/G0-绘制规范.md`；论文对照 = `physics-chain/papers.md`。**改图先改真源**。
+- **物理链**：真源 = `physics-chain/chain.json`；口径账本 = `physics-chain/README.md`；画法规范 = `physics-chain/design.md`；论文对照 = `physics-chain/papers.md`。**改图先改真源**。
 - **专题物理**：`FDM*.md`（分子冷却阈值 $m_{\rm crit}$ 以 `FDM_mcrit_report.md` 为唯一权威）、`XRAY_*.md`、`ACG_MCG_*.md`。**禁止**在别处重写同一主题的第二份副本。
 - **本册位置**：`docs/notes/HANDBOOK.md`，是**总纲**——只加"骨架与坐标"和新出现的**跨面**结论；深内容一律改上列权威文档，本册只更新指针。

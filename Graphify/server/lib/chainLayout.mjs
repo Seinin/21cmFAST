@@ -15,6 +15,7 @@
 import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { CHAIN_LAYOUT_FILE, DATA_DIR } from './paths.mjs'
+import { applyLayout as applyToCollab, readLayout as readFromCollab } from './collab.mjs'
 
 /** 写进文件里的归属标记：打开文件就知道它是谁的 */
 const GRAPH_ID = 'physics-chain'
@@ -95,20 +96,31 @@ export async function readChainLayout() {
 }
 
 /**
- * 写摆放：整份覆盖。
+ * 写摆放：**默认按 id 合并**。
  *
- * 页面交上来的就是**当前全部手摆坐标**（盘上那份 + 本机那份，见前端 `state/chainLayoutStore`），
- * 所以这里是替换而不是合并；交空对象 = 清掉覆盖层，这是"恢复默认摆放"的落点。
+ * 交上来的通常只是"这次动过的那几个 id"（前端 `state/chainLayoutStore` 的 `pending`）。
+ * 合并由服务端在写队列里做：先读盘上最新的一份，再把这几个 id 盖上去——于是任何一页
+ * 手上那份副本过期都不再要紧，也不会出现"在这一页保存、那一页的落点被清回默认"。
+ * 若改成整份替换，就要求调用方握有完整的一份，而这正是过期的来源。
+ *
+ * `mode: 'replace'` 才是整份替换，只有"恢复默认摆放"用它（交空对象 = 清掉覆盖层）。
  */
-export async function writeChainLayout(rawPositions) {
-  const { positions, skipped } = sanitizePositions(rawPositions)
+export async function writeChainLayout(rawPositions, { mode = 'merge' } = {}) {
+  const { positions: patch, skipped } = sanitizePositions(rawPositions)
   return enqueue(async () => {
     await fs.mkdir(DATA_DIR, { recursive: true })
+    /*
+     * 底子取**协作文档**而不是文件：协作客户端刚拖完、防抖还没落盘的 600ms 里，
+     * 文件是旧的；拿它当底会把刚拖的那几个位置顶回去。
+     */
+    const positions = mode === 'replace' ? patch : { ...readFromCollab(), ...patch }
     const payload = { graph: GRAPH_ID, updatedAt: new Date().toISOString(), positions }
     // 原子写：先写临时文件再 rename，避免半截文件
     const tmp = `${CHAIN_LAYOUT_FILE}.tmp-${randomUUID().slice(0, 8)}`
     await fs.writeFile(tmp, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
     await fs.rename(tmp, CHAIN_LAYOUT_FILE)
+    /* 同步进 Y.Doc：别人开着的页面会立刻收到这几个落点 */
+    applyToCollab(positions, { mode: 'replace' })
     return { layout: payload, updated: Object.keys(positions).length, skipped }
   })
 }

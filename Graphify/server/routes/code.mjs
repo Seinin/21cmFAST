@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { invalidateCodeCache, listCodeFiles, readCodeWindow } from '../lib/codeIndex.mjs'
+import { findCodeOccurrences, invalidateCodeCache, listCodeFiles, readCodeWindow } from '../lib/codeIndex.mjs'
 import { CODE_DIR } from '../lib/paths.mjs'
 
 export const codeRouter = Router()
@@ -59,6 +59,28 @@ codeRouter.get('/content', (req, res, next) => {
     to: toNumber(req.query.to),
   })
     .then((window) => res.json({ window }))
+    .catch(next)
+})
+
+/**
+ * GET /api/code/find —— 某个符号在一个文件里出现的所有行号。
+ *
+ * 读的是**整个文件**、却只回行号：参数定位要的是"一共几处、都在哪"，
+ * 正文由预览抽屉按段取（`/code/content`），两边各取所需、都不浪费。
+ *
+ * `from` / `to` 可选：给了就只在这段行区间里数（模块挂的代码常常只是一段），
+ * 不给则是整文件。参数定位走的就是"带区间"这一路。
+ *
+ * 例：GET /api/code/find?file=src/foo.c&q=KEEP_3D_VELOCITIES&from=460&to=480
+ */
+codeRouter.get('/find', (req, res, next) => {
+  const file = req.query.file
+  if (!file) {
+    res.status(400).json({ error: '缺少 file 参数' })
+    return
+  }
+  findCodeOccurrences(String(file), req.query.q, req.query.from, req.query.to)
+    .then((payload) => res.json(payload))
     .catch(next)
 })
 

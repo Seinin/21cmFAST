@@ -23,7 +23,7 @@
 #include "logger.h"
 #include "rng.h"
 
-void adj_complex_conj(fftwf_complex *HIRES_box) {
+void adj_complex_conj(fftwf_complex *HIRES_box) {//0和奈奎斯特点自共轭（实数），其余中间点需要取共轭
     /*****  Adjust the complex conjugate relations for a real array  *****/
 
     int i, j, k;
@@ -119,14 +119,14 @@ void sample_ic_modes(fftwf_complex *box, int grid_dim[3], double box_len[3], gsl
                     // now get the power spectrum; remember, only the magnitude of k counts (due
                     // to issotropy) this could be used to speed-up later maybe
                     k_mag = sqrt(k_x * k_x + k_y * k_y + k_z * k_z);
-                    p = power_in_k(k_mag);
+                    p = power_in_k(k_mag);//即PK
 
                     // ok, now we can draw the values of the real and imaginary part
                     // of our k entry from a Gaussian distribution
                     a = gsl_ran_ugaussian(r[thread_num]);
                     b = gsl_ran_ugaussian(r[thread_num]);
 
-                    box[grid_index_fftw_c(n_x, n_y, n_z, grid_dim)] =
+                    box[grid_index_fftw_c(n_x, n_y, n_z, grid_dim)] =//这个box就是HIRESBOX，它现在得到了一个K场
                         sqrt(VOLUME * p / 2.0) * (a + b * I);
                 }
             }
@@ -237,7 +237,7 @@ void compute_relative_velocities(fftwf_complex *box, fftwf_complex *box_saved, f
     LOG_SUPER_DEBUG("Completed Relative velocities.");
 }
 
-void compute_f_gradient(fftwf_complex *box_in, fftwf_complex *box_out, int dim[3], double len[3],
+void compute_f_gradient(fftwf_complex *box_in, fftwf_complex *box_out, int dim[3], double len[3],//        compute_f_gradient(box_saved, box, hi_dim, box_len, ii);
                         int axis) {
     int n_x, n_y, n_z;
 #pragma omp parallel private(n_x, n_y, n_z) num_threads(simulation_options_global -> N_THREADS)
@@ -250,24 +250,24 @@ void compute_f_gradient(fftwf_complex *box_in, fftwf_complex *box_out, int dim[3
             for (n_y = 0; n_y < dim[1]; n_y++) {
                 k_y = index_to_k(n_y, len[1], dim[1]);
                 // since physical space field is real, only half contains independent modes
-                for (n_z = 0; n_z <= dim[2] / 2; n_z++) {
+                for (n_z = 0; n_z <= dim[2] / 2; n_z++) {//z轴有一个除以2的截断
                     k_z = index_to_k(n_z, len[2], dim[2]);
                     k_sq = k_x * k_x + k_y * k_y + k_z * k_z;
 
-                    double kvec[3] = {k_x, k_y, k_z};
+                    double kvec[3] = {k_x, k_y, k_z};//k向量
                     // now set the velocities
-                    index = grid_index_fftw_c(n_x, n_y, n_z, dim);
-                    box_out[index] = box_in[index] * kvec[axis] * I / k_sq;
+                    index = grid_index_fftw_c(n_x, n_y, n_z, dim);//这个地方是nz最后一个维度，最后一个维度和最内层只有一半的维度应当一致；这里直接用速度场的复场覆盖，所以之前不需要进行转内存结构的操作
+                    box_out[index] = box_in[index] * kvec[axis] * I / k_sq;//ik/k^2*delta(k)
                 }
             }
         }
     }
     // set the DC mode (will currently be nan from the zero division above)
-    box_out[grid_index_fftw_c(0, 0, 0, dim)] = 0;
+    box_out[grid_index_fftw_c(0, 0, 0, dim)] = 0;//零模特殊处理，不然会NAN
 }
 
 void compute_f_laplacian(fftwf_complex *box_in, fftwf_complex *box_out, int dim[3], double len[3],
-                         int axes[2]) {
+                         int axes[2]) {//axes有两个，所以实空间下对应一个张量算子（其实是一个Hessian矩阵）
     int n_x, n_y, n_z;
 #pragma omp parallel private(n_x, n_y, n_z) num_threads(simulation_options_global -> N_THREADS)
     {
@@ -287,7 +287,7 @@ void compute_f_laplacian(fftwf_complex *box_in, fftwf_complex *box_out, int dim[
                     double kvec[3] = {k_x, k_y, k_z};
                     index = grid_index_fftw_c(n_x, n_y, n_z, dim);
                     // The Volume factor anticipates an inverse FFT
-                    box_out[index] = -kvec[axes[0]] * kvec[axes[1]] * box_in[index] / k_sq;
+                    box_out[index] = -kvec[axes[0]] * kvec[axes[1]] * box_in[index] / k_sq;//-k_i*k_j*delta(k)/k^2
                 }
             }
         }
@@ -296,7 +296,7 @@ void compute_f_laplacian(fftwf_complex *box_in, fftwf_complex *box_out, int dim[
     box_out[grid_index_fftw_c(0, 0, 0, dim)] = 0;
 }
 
-void compute_velocity_fields(fftwf_complex *box, fftwf_complex *box_saved, float *vel_pointers[3]) {
+void compute_velocity_fields(fftwf_complex *box, fftwf_complex *box_saved, float *vel_pointers[3]) {// compute_velocity_fields(HIRES_box, HIRES_box_saved, vel_pointers);
     // Computes the IC velocity fields
     // box: workspace box on high resolution grid
     // box_saved: saved copy of the initial density field in Fourier space on high resolution grid.
@@ -332,12 +332,12 @@ void compute_velocity_fields(fftwf_complex *box, fftwf_complex *box_saved, float
                 filter_box(box, hi_dim, FILTER_TOPHAT,
                            physconst.l_factor * simulation_options_global->BOX_LEN /
                                (simulation_options_global->HII_DIM + 0.0),
-                           0., 0.);
+                           0., 0.);//速度场球帽滤波，如果有需要（看条件）
             }
-        }
+        }//转到复空间积分和微分操作全是乘法算子，开销大大降低
 
         dft_c2r_cube(matter_options_global->USE_FFTW_WISDOM, simulation_options_global->DIM, D_PARA,
-                     simulation_options_global->N_THREADS, box);
+                     simulation_options_global->N_THREADS, box);//HIRESBOX现在是实空间速度场
 
         // now sample to lower res
         // now sample the filtered box
@@ -353,7 +353,7 @@ void compute_velocity_fields(fftwf_complex *box, fftwf_complex *box_saved, float
                         resample_index((int[3]){i, j, k}, dim_ratio_hi_pt, resampled_index);
                         index_f = grid_index_fftw_r(resampled_index[0], resampled_index[1],
                                                     resampled_index[2], hi_dim);
-                        vel_pointers[ii][index] = *((float *)box + index_f) / VOLUME;
+                        vel_pointers[ii][index] = *((float *)box + index_f) / VOLUME;//前面说过velpointers是一个代词；ii是方向，index唯一映射到三维坐标
                     }
                 }
             }
@@ -476,7 +476,7 @@ void compute_velocity_fields_2LPT(fftwf_complex *box, fftwf_complex *box_saved,
                         *((float *)box + index_f) += (component_ii * component_jj);
                         *((float *)box + index_f) -= (component_ij * component_ij);
                     }
-                }
+                }//到这里拿到的是Laplace(fai)2，下面还要通过转到复场解拉普拉斯方程
             }
         }
     }
@@ -580,7 +580,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
         int lo_dim[3] = {simulation_options_global->HII_DIM, simulation_options_global->HII_DIM,
                          (int)(simulation_options_global->NON_CUBIC_FACTOR *
                                simulation_options_global->HII_DIM)};
-        float *vel_pointers[3], *vel_pointers_2LPT[3];
+        float *vel_pointers[3], *vel_pointers_2LPT[3];//代词数组
         float *hires_v_2LPT[3] = {boxes->hires_vx_2LPT, boxes->hires_vy_2LPT, boxes->hires_vz_2LPT};
         if (matter_options_global->PERTURB_ON_HIGH_RES) {
             vel_pointers[0] = boxes->hires_vx;
@@ -596,7 +596,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
             vel_pointers_2LPT[0] = boxes->lowres_vx_2LPT;
             vel_pointers_2LPT[1] = boxes->lowres_vy_2LPT;
             vel_pointers_2LPT[2] = boxes->lowres_vz_2LPT;
-        }
+        }//涉及到PERTURBONHIGHRES的才会使用这个代词
         double dim_ratio_hi_lo = hi_dim[0] / (double)lo_dim[0];
 
         double box_len[3] = {
@@ -609,7 +609,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
             (fftwf_complex *)fftwf_malloc(sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);
         fftwf_complex *HIRES_box_saved =
             (fftwf_complex *)fftwf_malloc(sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);
-
+            //HIRESBOX是桌子，saved是仓库；
         // find factor of HII pixel size / deltax pixel size
 
         // ************  END INITIALIZATION ****************** //
@@ -633,7 +633,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
         // If we have a non zero input, we reverse the order of operations,
         // namely we assign the input to HIRES_box, inverse FFT it, and save the result in
         // HIRES_box_saved
-        if (non_zero_input) {
+        if (non_zero_input) {//如果有输入，先给HIRESBOX再存起来给HIRESBOXSAVED；如果没有，执行抽模造初始场，存到HIRESSAVED，再给HIRESDENSITY
 #pragma omp parallel shared(boxes, HIRES_box) private(i, j, k) \
     num_threads(simulation_options_global -> N_THREADS)
             {
@@ -646,7 +646,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
                             index_f = grid_index_fftw_r(i, j, k, hi_dim);
                             // remember to add the factor of VOLUME/TOT_NUM_PIXELS when converting
                             // from real space to k-space
-                            *((float *)HIRES_box + index_f) =
+                            *((float *)HIRES_box + index_f) =//转换到K空间内存
                                 boxes->hires_density[index_r] * VOLUME / TOT_NUM_PIXELS;
                         }
                     }
@@ -660,17 +660,17 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
             if (stat > 0) Throw(stat);
             LOG_SUPER_DEBUG("Inverse FFT'd hires boxes.");
 
-            memcpy(HIRES_box_saved, HIRES_box, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);
+            memcpy(HIRES_box_saved, HIRES_box, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);//现在HIRES和saved都是高分辨率δk
         } else {
             sample_ic_modes(HIRES_box, hi_dim, box_len, r);
-
+            //没有输入就自己造一个，HIRES_box输入进去当工作区用，输出的是k场
             memcpy(HIRES_box_saved, HIRES_box, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);
 
             /* ASSIGN HIRES DENSITY */
             // FFT back to real space
             int stat =
                 dft_c2r_cube(matter_options_global->USE_FFTW_WISDOM, simulation_options_global->DIM,
-                             D_PARA, simulation_options_global->N_THREADS, HIRES_box);
+                             D_PARA, simulation_options_global->N_THREADS, HIRES_box);//c2r跟着回到实场的内存操作
             if (stat > 0) Throw(stat);
             LOG_SUPER_DEBUG("FFT'd hires boxes.");
 
@@ -684,7 +684,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
                         for (k = 0; k < hi_dim[2]; k++) {
                             index_r = grid_index_general(i, j, k, hi_dim);
                             index_f = grid_index_fftw_r(i, j, k, hi_dim);
-                            boxes->hires_density[index_r] =
+                            boxes->hires_density[index_r] =//c2r后的HIRES场是K空间格式的内存，也就是说每行后会有空格；
                                 *((float *)HIRES_box + index_f) / VOLUME;
                         }
                     }
@@ -694,19 +694,19 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
             LOG_SUPER_DEBUG("Saved HIRES_box to struct.");
         }
         /* FILTER AND ASSIGN LOWRES DENSITY */
-        memcpy(HIRES_box, HIRES_box_saved, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);
-
+        memcpy(HIRES_box, HIRES_box_saved, sizeof(fftwf_complex) * KSPACE_NUM_PIXELS);//HIRESBOXSAVED此时一定是复场，但是HIRESBOX则不一定，如果是从零开始构建的分支此时应该是实场；这里统一处理，覆盖掉都是复场；
+        //从这里开始HIRES以及saved是复场，为了下面模糊再降采样得到低分辨率场
         // Only filter if we are perturbing on the low-resolution grid
-        if (simulation_options_global->DIM != simulation_options_global->HII_DIM) {
-            filter_box(HIRES_box, hi_dim, FILTER_TOPHAT,
+        if (simulation_options_global->DIM != simulation_options_global->HII_DIM) {//之前的版本用的是PETRURBONHIGHRES这个参数；现在改成了DIM和HII_DIM比较。事实上两者不等价；
+            filter_box(HIRES_box, hi_dim, FILTER_TOPHAT,                            //因为PERTURBONHIGHRES即使为True，DIM==HIIDIM的话也不需要滤波，这三个量作为InputParameters没有约束；真正的条件是DIM和HIIDIM是否相等；
                        physconst.l_factor * simulation_options_global->BOX_LEN /
                            (simulation_options_global->HII_DIM + 0.0),
                        0., 0.);
-        }
+        }//注意参数没有LOWRESBOX，它是在HIGHRES上直接做的球帽模糊；这当然是可行的，因为还有一个HIRESBOXSAVED副本
 
         // FFT back to real space
         dft_c2r_cube(matter_options_global->USE_FFTW_WISDOM, simulation_options_global->DIM, D_PARA,
-                     simulation_options_global->N_THREADS, HIRES_box);
+                     simulation_options_global->N_THREADS, HIRES_box);//HIRESBOX现在是模糊的实场
 
         // Renormalise the FFT'd box (sample the high-res box if we are perturbing on the
         // low-res grid)
@@ -723,20 +723,20 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
                         resample_index((int[3]){i, j, k}, dim_ratio_hi_lo, resampled_index);
                         index_f = grid_index_fftw_r(resampled_index[0], resampled_index[1],
                                                     resampled_index[2], hi_dim);
-                        boxes->lowres_density[index_r] = *((float *)HIRES_box + index_f) / VOLUME;
+                        boxes->lowres_density[index_r] = *((float *)HIRES_box + index_f) / VOLUME;//注意，HIRESBOX在c2r以后内存结构还是K空间的，所有用fftw的寻址方式
                     }
-                }
+                }//单点降采样；699行到728行做的事情就是球帽模糊再降采样，没有用一个函数包装起来
             }
         }
 
         if (matter_options_global->V_CB_MODEL == V_CB_MODEL_FLUCTS) {
-            compute_relative_velocities(HIRES_box, HIRES_box_saved, boxes->lowres_vcb);
+            compute_relative_velocities(HIRES_box, HIRES_box_saved, boxes->lowres_vcb);//vcb一定是低分辨率的实场
         }
 
         // Now look at the velocities
 
-        compute_velocity_fields(HIRES_box, HIRES_box_saved, vel_pointers);
-
+        compute_velocity_fields(HIRES_box, HIRES_box_saved, vel_pointers);//有高低之分
+            //泽氏近似，算速度场
         // * *************************************************** * //
         // *              BEGIN 2LPT PART                        * //
         // * *************************************************** * //
@@ -748,7 +748,7 @@ int ComputeInitialConditions(random_huge random_seed, InitialConditions *boxes) 
         // of phi_1, to avoid allocating more memory (argument 3)
         if (matter_options_global->PERTURB_ALGORITHM == PERTURB_ALGORITHM_2LPT) {
             compute_velocity_fields_2LPT(HIRES_box, HIRES_box_saved, hires_v_2LPT,
-                                         vel_pointers_2LPT);
+                                         vel_pointers_2LPT);//有高低之分
         }
         LOG_SUPER_DEBUG("Done 2LPT.");
 

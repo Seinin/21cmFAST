@@ -127,6 +127,11 @@ export function applyDraft(currentGraph, draft) {
       )
       existing.refs = unionRefs(existing.refs, draftNode.refs)
       if (draftNode.topics) existing.topics = unionTopics(existing.topics, draftNode.topics)
+      // 参数名并集：重跑导入不该把用户手工摘掉的参数再塞回去，但也别丢掉草案新增的
+      if (draftNode.inputParams?.length) {
+        const merged = [...new Set([...(existing.inputParams || []), ...draftNode.inputParams])].slice(0, 64)
+        existing.inputParams = merged
+      }
       if (draftNode.parent !== undefined) pendingParents.push({ node: existing, token: draftNode.parent, index })
       // 语义标记可以随草案更新；**坐标不更新**——否则重跑一次导入就会把用户手摆的版面冲掉
       if (draftNode.conditional !== undefined) existing.conditional = Boolean(draftNode.conditional)
@@ -145,6 +150,8 @@ export function applyDraft(currentGraph, draft) {
       tagDetails: {},
       refs: draftNode.refs || [],
       topics: draftNode.topics || [],
+      // 草案带了参数就落上；空则整条键不出现（与 POST /nodes 的口径一致）
+      ...(draftNode.inputParams?.length ? { inputParams: draftNode.inputParams.slice(0, 64) } : {}),
       parent: null,
       conditional: Boolean(draftNode.conditional),
       /**
